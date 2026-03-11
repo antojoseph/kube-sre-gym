@@ -367,3 +367,9 @@ kube-sre-gym/
 5. **GRPO over PPO** — GRPO compares multiple rollouts of the same prompt, producing stable advantages without a value function. Better suited for sparse, delayed rewards (most reward comes at episode end).
 
 6. **Environment co-evolution** — We intentionally treat environment bugs as part of the story. When training exposed issues in our command parser, judge, and health checks, we fixed them — making the environment better alongside the agent. This is recursive self-improvement at the platform level.
+
+---
+
+## TODO
+
+- [ ] **Generate more real-world SRE scenarios** — Current fault types (OOM, crashloop, bad image, bad config, scale zero) cover the basics but real production incidents are far more varied. Need scenarios for: network policies blocking traffic, certificate expiration, persistent volume claim failures, node pressure eviction, DNS resolution failures, init container failures, sidecar crashes, resource quota exhaustion across teams, HPA misconfiguration, rolling update stuck on bad readiness probe, cordon/drain incidents, etcd latency, and cascading failures from upstream service degradation. These should come from real incident postmortems, not just synthetic injection patterns.
