@@ -131,13 +131,36 @@ class LLMClient:
         return response.choices[0].message.content
 
     def _chat_openai(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
+        """Call OpenAI API with retry on transient errors."""
+        from openai import APIStatusError, RateLimitError
+
+        kwargs = {
+            "model": self.model,
+            "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        return response.choices[0].message.content
+            "temperature": temperature,
+        }
+        # OpenAI GPT-5+ requires max_completion_tokens; local vLLM uses max_tokens
+        if "openai.com" in str(self.client.base_url):
+            kwargs["max_completion_tokens"] = max_tokens
+        else:
+            kwargs["max_tokens"] = max_tokens
+
+        for attempt in range(3):
+            try:
+                response = self.client.chat.completions.create(**kwargs)
+                return response.choices[0].message.content
+            except RateLimitError:
+                wait = 2 ** attempt
+                logger.warning(f"OpenAI rate limited, retrying in {wait}s...")
+                time.sleep(wait)
+            except APIStatusError as e:
+                if e.status_code >= 500 and attempt < 2:
+                    wait = 2 ** attempt
+                    logger.warning(f"OpenAI server error ({e.status_code}), retrying in {wait}s...")
+                    time.sleep(wait)
+                else:
+                    raise
+        raise RuntimeError("OpenAI API failed after 3 retries")

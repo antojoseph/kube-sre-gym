@@ -473,6 +473,10 @@ class CommandHandler:
                     if not c.resources:
                         c.resources = client.V1ResourceRequirements()
                     c.resources.limits = {**(c.resources.limits or {}), **limits}
+                    # Clear requests that would exceed new limits — K8s rejects request > limit
+                    if c.resources.requests:
+                        for k in limits:
+                            c.resources.requests.pop(k, None)
                     matched = True
             if not matched:
                 return (f"error: container '{container_name}' not found in deployment {deploy_name}. "

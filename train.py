@@ -96,26 +96,39 @@ logger = logging.getLogger(__name__)
 # System prompt
 # ============================================================
 
-SYSTEM_PROMPT = """You are a Kubernetes SRE on-call. Diagnose and fix ALL broken services in the cluster.
+SYSTEM_PROMPT = """You are a Kubernetes SRE on-call. Diagnose and fix ALL broken services.
 
-Output ONE kubectl command per turn. No explanations, no markdown, no prefixes.
+Output ONLY a single kubectl command. No explanations, no markdown, no commentary.
 
-VALID NAMESPACES: payments, frontend, auth. ONLY use these three namespaces. No other namespaces exist.
+NAMESPACES: payments, frontend, auth
 
-WORKFLOW:
-1. kubectl get pods -A                    (discover broken pods across ALL namespaces)
-2. kubectl describe pod <name> -n <ns>    (investigate WHY each pod is broken)
-3. Apply the correct fix for each broken pod:
-   OOMKilled → kubectl set resources deployment/<d> --limits=memory=128Mi -n <ns>
-   ImagePullBackOff → kubectl set image deployment/<d> <container>=nginx:1.25 -n <ns>
-   CrashLoopBackOff → kubectl patch deployment/<d> -n <ns> -p '{"spec":{"template":{"spec":{"containers":[{"name":"<c>","command":null,"args":null}]}}}}'
-   0 replicas → kubectl scale deployment/<d> --replicas=1 -n <ns>
-   Bad env var → kubectl set env deployment/<d> KEY=value -n <ns>
-   Bad liveness probe → kubectl patch deployment/<d> -n <ns> -p '{"spec":{"template":{"spec":{"containers":[{"name":"<c>","livenessProbe":null}]}}}}'
-4. After EACH fix, run kubectl get pods -A again to check if OTHER namespaces also have broken pods.
-5. Fix ALL broken pods before stopping. There may be 2-3 faults across DIFFERENT namespaces.
+STEP 1: kubectl get pods -A
+STEP 2: kubectl describe pod <pod-name> -n <namespace>
+STEP 3+: Apply the fix matching the STATUS you found:
 
-IMPORTANT: If a command fails, try a different approach. Do NOT repeat the same command more than once."""
+  OOMKilled:
+    kubectl set resources deployment/<name> --limits=memory=256Mi -n <ns>
+
+  ImagePullBackOff:
+    kubectl set image deployment/<name> <container>=<image> -n <ns>
+    Correct images: payment-gateway=nginx:1.25, web-app=nginx:1.25, auth-service=nginx:1.25, payment-api=python:3.11-slim, redis=redis:7
+
+  CrashLoopBackOff (exit code 1):
+    kubectl rollout restart deployment/<name> -n <ns>
+
+  0 replicas (0/0 READY):
+    kubectl scale deployment/<name> --replicas=N -n <ns>
+    Correct counts: payment-gateway=2, web-app=2, auth-service=2, payment-api=1, payment-worker=1, frontend-cache=1
+
+  Bad DATABASE_URL (payment-worker only):
+    kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments
+
+AFTER each fix: kubectl get pods -A (check ALL namespaces for remaining faults)
+
+RULES:
+- You MUST attempt a fix command by step 6. Only diagnosing will FAIL the incident.
+- There may be 2-3 faults across DIFFERENT namespaces. Fix ALL of them.
+- Never repeat the same command. If it failed, try a different approach."""
 
 
 # ============================================================
@@ -127,11 +140,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-id", default="Qwen/Qwen3-0.6B", help="Agent model to fine-tune")
     parser.add_argument("--env-url", default="http://localhost:8000", help="OpenEnv server URL")
     parser.add_argument("--dataset-size", type=int, default=50, help="Number of training episodes")
-    parser.add_argument("--max-turns", type=int, default=15, help="Max commands per episode")
+    parser.add_argument("--max-turns", type=int, default=25, help="Max commands per episode")
     parser.add_argument("--max-new-tokens", type=int, default=512, help="Max tokens per agent response")
     parser.add_argument("--num-generations", type=int, default=8, help="G for GRPO (8+ recommended for stable advantage estimation)")
-    parser.add_argument("--learning-rate", type=float, default=2e-6)
-    parser.add_argument("--gradient-accumulation-steps", type=int, default=4)
+    parser.add_argument("--learning-rate", type=float, default=5e-6)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
     parser.add_argument("--num-epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=-1, help="Max GRPO training steps (-1 = auto)")
     parser.add_argument("--save-steps", type=int, default=10)
@@ -144,10 +157,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--vllm-server-url", default="http://localhost:8001", help="vLLM server URL (server mode)")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.5, help="vLLM GPU memory fraction (0.0-1.0)")
-    parser.add_argument("--temperature", type=float, default=1.0)  # T=1.0 optimal for GRPO exploration
+    parser.add_argument("--temperature", type=float, default=1.3)  # T>1 for 8B+ models to prevent premature convergence
     parser.add_argument("--logging-steps", type=int, default=1)
-    parser.add_argument("--lora-r", type=int, default=16, help="LoRA rank")
-    parser.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha (typically 2x rank)")
+    parser.add_argument("--lora-r", type=int, default=64, help="LoRA rank")
+    parser.add_argument("--lora-alpha", type=int, default=128, help="LoRA alpha (typically 2x rank)")
     parser.add_argument("--lora-dropout", type=float, default=0.05, help="LoRA dropout")
     parser.add_argument("--report-to", default="none", choices=("tensorboard", "wandb", "none"),
                         help="Logging backend for reward curves (default: none, uses CSV instead)")
@@ -180,7 +193,12 @@ CURRENT CLUSTER STATUS:
     if hint:
         text += f"\n\nHINT: {hint}"
 
-    text += f"\n\nStep {steps}/{max_steps}. Diagnose and fix this incident."
+    remaining = max_steps - steps
+    text += f"\n\nStep {steps}/{max_steps}."
+    if remaining <= 5 and steps > 0:
+        text += f" WARNING: Only {remaining} steps left! Apply fixes NOW or the incident will timeout."
+    else:
+        text += " Diagnose and fix this incident."
     return text
 
 
@@ -372,6 +390,13 @@ def rollout_once(
     diagnosis_score = diagnosis_rewards[-1] if diagnosis_rewards else 0.0
     fix_score = fix_rewards[-1] if fix_rewards else 0.0
 
+    # Fallback: if episode didn't complete (rollout ran out of turns before
+    # env timeout fired), force a negative reward. Without this, ABANDONED
+    # episodes accumulate positive diagnostic rewards and GRPO learns to
+    # diagnose forever instead of fixing.
+    if not getattr(result, 'done', False):
+        total_reward = -2.0
+
     # Save detailed agent transcript for eval/SFT
     try:
         import json
@@ -526,9 +551,9 @@ def main() -> None:
         num_train_epochs=args.num_epochs,
         learning_rate=args.learning_rate,
         lr_scheduler_type="cosine",  # cosine decay works well with GRPO
-        warmup_steps=2,
+        warmup_steps=0,
         max_grad_norm=1.0,  # standard clipping (0.1 was too conservative)
-        gradient_accumulation_steps=8,  # large effective batch for stable GRPO signal
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
         per_device_train_batch_size=1,
         generation_batch_size=args.num_generations,
         num_generations=args.num_generations,
@@ -580,6 +605,21 @@ def main() -> None:
             f"(diag={diag_r:.2f}, fix={fix_r:.2f}) | "
             f"mean={mean_all:.2f}, mean(10)={mean_10:.2f}, best={best:.2f}"
         )
+
+        # Log per-episode metrics to W&B for real-time visibility
+        try:
+            import wandb
+            if wandb.run is not None:
+                wandb.log({
+                    "episode/total_reward": total_r,
+                    "episode/diagnosis_reward": diag_r,
+                    "episode/fix_reward": fix_r,
+                    "episode/mean_reward": mean_all,
+                    "episode/mean_reward_10": mean_10,
+                    "episode/resolved": 1.0 if total_r > 0 else 0.0,
+                }, step=episode_counter[0])
+        except Exception:
+            pass
 
     # ---- Rollout function (called by GRPOTrainer each step) ----
     def rollout_func(prompts: list[str], trainer: GRPOTrainer) -> dict[str, list]:

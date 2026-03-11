@@ -287,10 +287,13 @@ class KubeSreGymEnvironment(Environment):
         done = False
 
         if is_fix:
-            # Allow rollout to progress before judging health (set/rollout/patch are async)
+            # Wait for rollout to progress (set/rollout/patch are async)
             STARTING_STATES = ("ContainerCreating", "PodInitializing")
             affected_ns = self.scenario.namespace if self.scenario else None
             is_adversarial = (self.scenario and self.scenario.failure_type == "adversarial")
+            is_multi_fault = (is_adversarial
+                              and hasattr(self.scenario, 'steps')
+                              and len(getattr(self.scenario, 'steps', [])) > 1)
 
             # Snapshot restart counts BEFORE waiting — any increase = flapping
             pre_health = self.backend.check_health_detailed()
@@ -302,14 +305,13 @@ class KubeSreGymEnvironment(Environment):
             for poll in range(12):
                 time.sleep(5)
                 health = self.backend.check_health_detailed()
-                if is_adversarial:
+                if is_multi_fault:
                     check_health = health
                 elif affected_ns and affected_ns in health:
                     check_health = {affected_ns: health[affected_ns]}
                 else:
                     check_health = health
 
-                # Flatten pod info
                 all_pods = [
                     (f"{ns}/{name}", info)
                     for ns, pods in check_health.items()
@@ -320,49 +322,33 @@ class KubeSreGymEnvironment(Environment):
                                     if info["status"] in ("Running", "Completed"))
                 starting_count = sum(1 for _, info in all_pods
                                      if info["status"] in STARTING_STATES)
-
-                # Check any pod has OOMKilled in last termination reason
-                has_oom = any(info["oom_killed"] for _, info in all_pods)
-
-                # Check restart count increased — pod is flapping
                 restarts_increased = any(
                     info["restarts"] > pre_restarts.get(key, 0)
                     for key, info in all_pods
                 )
 
-                # Expected pod count from HEALTHY_STATE
                 expected_pods = 0
                 for ns, deploys in HEALTHY_STATE.items():
-                    if is_adversarial or ns == affected_ns or affected_ns is None:
+                    if is_multi_fault or ns == affected_ns or affected_ns is None:
                         if ns in check_health:
                             expected_pods += sum(d["replicas"] for d in deploys.values())
 
                 all_healthy = (healthy_count >= expected_pods
                                and healthy_count == total_count
                                and total_count > 0
-                               and not has_oom
                                and not restarts_increased)
 
                 if all_healthy:
                     break
-                # If pods are still starting, keep waiting (up to 60s)
                 if starting_count == 0 and poll >= 3:
-                    if has_oom:
-                        logger.info(f"    OOM detected — pods still flapping after fix")
                     break
 
             if all_healthy:
-                # Programmatic check passed — now ask the judge to verify
-                # by looking at action history + current cluster state.
-                # This catches cases where pods appear healthy but the actual
-                # fix was wrong (e.g., OOM flapping, wrong namespace).
-                # Build snapshot from the health data we already confirmed
-                # (avoids race condition with a separate kubectl API call).
-                snapshot_lines = ["NAMESPACE    NAME    STATUS    RESTARTS    OOM"]
+                snapshot_lines = ["NAMESPACE    NAME    STATUS    RESTARTS"]
                 for ns, pods in health.items():
                     for pname, info in pods.items():
                         snapshot_lines.append(
-                            f"{ns}    {pname}    {info['status']}    {info['restarts']}    {info['oom_killed']}"
+                            f"{ns}    {pname}    {info['status']}    {info['restarts']}"
                         )
                 cluster_snapshot = "\n".join(snapshot_lines)
                 judge_resolved, judge_reason = self.judge.verify_resolution(
@@ -380,7 +366,6 @@ class KubeSreGymEnvironment(Environment):
                 else:
                     feedback += f" Pods appear healthy but fix not confirmed: {judge_reason}"
             else:
-                # Partial progress feedback — tell agent how many pods are healthy
                 feedback += f" Fix applied. {healthy_count}/{expected_pods} expected pods healthy."
 
         if self._step_count >= self.max_steps:

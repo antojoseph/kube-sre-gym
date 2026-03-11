@@ -161,6 +161,7 @@ class K8sBackend:
                         if not c.resources:
                             c.resources = client.V1ResourceRequirements()
                         c.resources.limits = {"memory": spec["memory_limit"]}
+                        c.resources.requests = {"cpu": "50m", "memory": "64Mi"}
                         c.env = [client.V1EnvVar(name=k, value=v)
                                  for k, v in spec["env"].items()]
                         c.command = spec.get("command")  # None if not in HEALTHY_STATE
@@ -185,17 +186,15 @@ class K8sBackend:
                 except ApiException as e:
                     logger.error(f"Failed to reset {deploy_name} in {ns}: {e.reason}")
 
-            # Clean up broken pods from old ReplicaSets (they won't self-heal)
+            # Delete ALL pods so old ReplicaSets don't linger with stale specs.
+            # The deployment controller recreates them from the new (patched) RS.
             try:
                 pods = self.v1.list_namespaced_pod(ns)
                 for p in pods.items:
-                    status = _pod_status(p)
-                    if status not in ("Running", "Completed", "ContainerCreating", "PodInitializing"):
-                        try:
-                            self.v1.delete_namespaced_pod(p.metadata.name, ns)
-                            logger.info(f"Deleted broken pod {p.metadata.name} ({status}) in {ns}")
-                        except ApiException:
-                            pass
+                    try:
+                        self.v1.delete_namespaced_pod(p.metadata.name, ns)
+                    except ApiException:
+                        pass
             except ApiException:
                 pass
 

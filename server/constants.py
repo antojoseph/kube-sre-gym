@@ -44,7 +44,7 @@ HEALTHY_STATE = {
     "payments": {
         "payment-gateway": {
             "container_name": "payment-gateway", "image": "nginx:1.25",
-            "env": {}, "memory_limit": "128Mi", "replicas": 2,
+            "env": {}, "memory_limit": "256Mi", "replicas": 2,
             "liveness_probe": {"path": "/", "port": 80},
         },
         "payment-worker": {
@@ -66,19 +66,19 @@ HEALTHY_STATE = {
     "frontend": {
         "web-app": {
             "container_name": "web-app", "image": "nginx:1.25",
-            "env": {}, "memory_limit": "128Mi", "replicas": 2,
+            "env": {}, "memory_limit": "256Mi", "replicas": 2,
             "liveness_probe": {"path": "/", "port": 80},
         },
         "frontend-cache": {
-            "container_name": "frontend-cache", "image": "redis:7",
-            "env": {}, "memory_limit": "128Mi", "replicas": 1,
+            "container_name": "redis", "image": "redis:7",
+            "env": {}, "memory_limit": "256Mi", "replicas": 1,
             "liveness_probe": None,
         },
     },
     "auth": {
         "auth-service": {
             "container_name": "auth-service", "image": "nginx:1.25",
-            "env": {}, "memory_limit": "128Mi", "replicas": 2,
+            "env": {}, "memory_limit": "256Mi", "replicas": 2,
             "liveness_probe": {"path": "/", "port": 80},
         },
     },
