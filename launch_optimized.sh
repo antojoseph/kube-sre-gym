@@ -114,7 +114,7 @@ tmux new-window -t sre-opt -n "train" \
        --gradient-accumulation-steps 4 \
        --max-steps 100 \
        --vllm-mode colocate \
-       --vllm-gpu-memory-utilization 0.6 \
+       --vllm-gpu-memory-utilization 0.35 \
        --temperature 1.3 \
        --report-to wandb \
        2>&1 | tee /tmp/train.log; exec bash"
