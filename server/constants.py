@@ -3,17 +3,32 @@ Shared constants for the Kube SRE Gym environment.
 
 Central place for topology, failure descriptions, namespace lists, and defaults.
 Imported by k8s_backend, scenario_generator, adversarial_designer, and environment.
+
+Parallelism: set WORKER_ID=0..N env var before starting each server process.
+Each worker operates on its own namespace set (payments-0, frontend-0, auth-0, etc.)
+to allow multiple independent episodes in parallel. WORKER_ID=0 (default) uses
+unsuffixed namespaces for backwards compatibility.
 """
+
+import os
+
+# ---- Worker-based namespace isolation ----
+WORKER_ID = int(os.environ.get("WORKER_ID", "0"))
+_NS_SUFFIX = f"-{WORKER_ID}" if WORKER_ID > 0 else ""
+
+def _ns(name: str) -> str:
+    """Apply worker suffix to a namespace name."""
+    return f"{name}{_NS_SUFFIX}"
 
 # ---- Cluster topology: namespace -> deployments ----
 # Must match sample_app/base/ manifests
 TOPOLOGY = {
-    "payments": ["payment-gateway", "payment-worker", "payment-api"],
-    "frontend": ["web-app", "frontend-cache"],
-    "auth": ["auth-service"],
+    _ns("payments"): ["payment-gateway", "payment-worker", "payment-api"],
+    _ns("frontend"): ["web-app", "frontend-cache"],
+    _ns("auth"): ["auth-service"],
 }
 
-APP_NAMESPACES = ["payments", "frontend", "auth", "hackathon"]
+APP_NAMESPACES = [_ns("payments"), _ns("frontend"), _ns("auth"), _ns("hackathon")]
 
 DEFAULT_NAMESPACE = "default"
 MAX_STEPS = 15
@@ -55,7 +70,7 @@ HEALTHY_STATE = {
     # payment-db and auth-db are StatefulSets — not managed by reset().
     # readiness_probe: {path, port} if deployment has one, else None
     # strategy: deployment strategy (defaults to RollingUpdate if absent)
-    "payments": {
+    _ns("payments"): {
         "payment-gateway": {
             "container_name": "payment-gateway", "image": "nginx:1.25",
             "env": {}, "memory_limit": "256Mi", "replicas": 2,
@@ -83,7 +98,7 @@ HEALTHY_STATE = {
             "args": ['import http.server, time\nprint("payment-api: Ready, serving on port 8080")\nserver = http.server.HTTPServer((\'\', 8080), http.server.SimpleHTTPRequestHandler)\nserver.serve_forever()\n'],
         },
     },
-    "frontend": {
+    _ns("frontend"): {
         "web-app": {
             "container_name": "web-app", "image": "nginx:1.25",
             "env": {}, "memory_limit": "256Mi", "replicas": 2,
@@ -99,7 +114,7 @@ HEALTHY_STATE = {
             "requests": {"cpu": "50m", "memory": "64Mi"},
         },
     },
-    "auth": {
+    _ns("auth"): {
         "auth-service": {
             "container_name": "auth-service", "image": "nginx:1.25",
             "env": {}, "memory_limit": "256Mi", "replicas": 2,
@@ -114,8 +129,9 @@ HEALTHY_STATE = {
 INJECTED_TAINT_KEY = "sre-gym/fault"
 
 # ---- Timeouts ----
-RESET_POLL_INTERVAL = 3     # seconds between health checks during reset
-RESET_MAX_POLLS = 20        # max iterations waiting for healthy pods (60s)
-INJECT_WAIT_DEFAULT = 8     # seconds to wait after fault injection
-INJECT_VISIBILITY_MAX_POLLS = 20  # max polls waiting for fault to become visible
-INJECT_VISIBILITY_INTERVAL = 3    # seconds between visibility checks
+# Tuned for single-node k3s where pods come up in seconds, not minutes.
+RESET_POLL_INTERVAL = 2     # seconds between health checks during reset
+RESET_MAX_POLLS = 15        # max iterations waiting for healthy pods (30s)
+INJECT_WAIT_DEFAULT = 5     # seconds to wait after fault injection
+INJECT_VISIBILITY_MAX_POLLS = 10  # max polls waiting for fault to become visible
+INJECT_VISIBILITY_INTERVAL = 2    # seconds between visibility checks

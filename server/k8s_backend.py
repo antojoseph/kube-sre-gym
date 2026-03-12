@@ -13,7 +13,7 @@ import time
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
-from .constants import APP_NAMESPACES, HEALTHY_STATE, RESET_POLL_INTERVAL, RESET_MAX_POLLS, INJECTED_TAINT_KEY
+from .constants import APP_NAMESPACES, HEALTHY_STATE, RESET_POLL_INTERVAL, RESET_MAX_POLLS, INJECTED_TAINT_KEY, WORKER_ID
 from .k8s_commands import CommandHandler, _pod_status
 from .k8s_injectors import FailureInjector
 
@@ -90,8 +90,79 @@ class K8sBackend:
         self.v1 = client.CoreV1Api()
         self.apps_v1 = client.AppsV1Api()
 
+        # Ensure worker namespaces exist (for parallel training)
+        if WORKER_ID > 0:
+            self._ensure_worker_namespaces()
+
         self.commands = CommandHandler(self.v1, self.apps_v1)
         self.injector = FailureInjector(self.v1, self.apps_v1, self.commands)
+
+    def _ensure_worker_namespaces(self):
+        """Create worker-suffixed namespaces and deploy base manifests into them.
+
+        Called only for WORKER_ID > 0. Worker 0 uses the original namespaces
+        which are created by the deploy_all.sh script.
+        """
+        for ns in self.app_namespaces:
+            try:
+                self.v1.read_namespace(ns)
+                logger.info(f"Worker {WORKER_ID}: namespace '{ns}' already exists")
+            except ApiException:
+                self.v1.create_namespace(
+                    client.V1Namespace(metadata=client.V1ObjectMeta(name=ns))
+                )
+                logger.info(f"Worker {WORKER_ID}: created namespace '{ns}'")
+
+        # Bootstrap deployments from HEALTHY_STATE into the new namespaces.
+        # This creates the same deployments as sample_app/base/ but in
+        # worker-suffixed namespaces.
+        for ns, deployments in HEALTHY_STATE.items():
+            for deploy_name, spec in deployments.items():
+                try:
+                    self.apps_v1.read_namespaced_deployment(deploy_name, ns)
+                    continue  # already exists
+                except ApiException:
+                    pass
+
+                container = client.V1Container(
+                    name=spec["container_name"],
+                    image=spec["image"],
+                    resources=client.V1ResourceRequirements(
+                        requests=dict(spec.get("requests", {"cpu": "50m", "memory": "64Mi"})),
+                        limits={"memory": spec["memory_limit"]},
+                    ),
+                )
+                if spec.get("command"):
+                    container.command = spec["command"]
+                if spec.get("args"):
+                    container.args = spec["args"]
+                if spec.get("env"):
+                    container.env = [
+                        client.V1EnvVar(name=k, value=v)
+                        for k, v in spec["env"].items()
+                    ]
+                if spec.get("liveness_probe"):
+                    p = spec["liveness_probe"]
+                    container.liveness_probe = client.V1Probe(
+                        http_get=client.V1HTTPGetAction(path=p["path"], port=p["port"]),
+                        initial_delay_seconds=10, period_seconds=10,
+                    )
+
+                deploy = client.V1Deployment(
+                    metadata=client.V1ObjectMeta(name=deploy_name, namespace=ns),
+                    spec=client.V1DeploymentSpec(
+                        replicas=spec["replicas"],
+                        selector=client.V1LabelSelector(
+                            match_labels={"app": deploy_name},
+                        ),
+                        template=client.V1PodTemplateSpec(
+                            metadata=client.V1ObjectMeta(labels={"app": deploy_name}),
+                            spec=client.V1PodSpec(containers=[container]),
+                        ),
+                    ),
+                )
+                self.apps_v1.create_namespaced_deployment(ns, deploy)
+                logger.info(f"Worker {WORKER_ID}: created deployment '{deploy_name}' in '{ns}'")
 
     def execute(self, command: str) -> str:
         """Parse and execute a kubectl-style command on the real cluster."""

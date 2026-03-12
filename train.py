@@ -166,7 +166,8 @@ RULES:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="GRPO training for K8s SRE agent")
     parser.add_argument("--model-id", default="Qwen/Qwen3-8B", help="Agent model to fine-tune")
-    parser.add_argument("--env-url", default="http://localhost:8000", help="OpenEnv server URL")
+    parser.add_argument("--env-url", default="http://localhost:8000", help="OpenEnv server base URL (worker 0)")
+    parser.add_argument("--num-env-workers", type=int, default=1, help="Parallel env workers (each on consecutive ports)")
     parser.add_argument("--dataset-size", type=int, default=50, help="Number of training episodes")
     parser.add_argument("--max-turns", type=int, default=25, help="Max commands per episode")
     parser.add_argument("--max-new-tokens", type=int, default=512, help="Max tokens per agent response")
@@ -548,6 +549,7 @@ def main() -> None:
     logger.info("=" * 60)
     logger.info(f"Agent model:    {args.model_id}")
     logger.info(f"Env URL:        {args.env_url}")
+    logger.info(f"Env workers:    {args.num_env_workers}")
     logger.info(f"Episodes:       {args.dataset_size}")
     logger.info(f"Generations/G:  {args.num_generations}")
     logger.info(f"vLLM mode:      {args.vllm_mode}")
@@ -557,8 +559,16 @@ def main() -> None:
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # ---- Connect to OpenEnv server ----
-    env = KubeSreGymEnv(base_url=args.env_url)
+    # ---- Connect to OpenEnv server(s) ----
+    # Multiple workers run on consecutive ports for parallel episodes.
+    base_port = int(args.env_url.rsplit(":", 1)[-1])
+    base_url = args.env_url.rsplit(":", 1)[0]
+    envs = []
+    for i in range(args.num_env_workers):
+        url = f"{base_url}:{base_port + i}"
+        envs.append(KubeSreGymEnv(base_url=url))
+        logger.info(f"  Connected to env worker {i}: {url}")
+    env = envs[0]  # backwards compat for single-worker mode
 
     # ---- Dataset (each entry triggers one episode) ----
     dataset_prompt = "Diagnose and fix this Kubernetes incident."
@@ -651,6 +661,27 @@ def main() -> None:
 
     # ---- Rollout function (called by GRPOTrainer each step) ----
     def rollout_func(prompts: list[str], trainer: GRPOTrainer) -> dict[str, list]:
+        num_workers = len(envs)
+
+        def _run_one(idx_prompt):
+            idx, _prompt = idx_prompt
+            worker_env = envs[idx % num_workers]
+            return rollout_once(
+                trainer=trainer,
+                env=worker_env,
+                tokenizer=tokenizer,
+                system_prompt=SYSTEM_PROMPT,
+                max_turns=args.max_turns,
+            )
+
+        # Parallel episodes across env workers
+        if num_workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                episodes = list(pool.map(_run_one, enumerate(prompts)))
+        else:
+            episodes = [_run_one((i, p)) for i, p in enumerate(prompts)]
+
         episode_prompt_ids: list[list[int]] = []
         episode_completion_ids: list[list[int]] = []
         episode_logprobs: list[list[float]] = []
@@ -658,14 +689,7 @@ def main() -> None:
         diagnosis_rewards: list[float] = []
         fix_rewards: list[float] = []
 
-        for prompt_text in prompts:
-            episode = rollout_once(
-                trainer=trainer,
-                env=env,
-                tokenizer=tokenizer,
-                system_prompt=SYSTEM_PROMPT,
-                max_turns=args.max_turns,
-            )
+        for episode in episodes:
             episode_prompt_ids.append(episode["prompt_ids"])
             episode_completion_ids.append(episode["completion_ids"])
             episode_logprobs.append(episode["logprobs"])
@@ -715,7 +739,11 @@ def main() -> None:
     try:
         trainer.train()
     finally:
-        env.close()
+        for e in envs:
+            try:
+                e.close()
+            except Exception:
+                pass
 
         # Always generate the reward plot — even if training was interrupted.
         # CSV is written incrementally so we always have data.

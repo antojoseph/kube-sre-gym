@@ -19,7 +19,7 @@ import time
 
 from .llm_client import LLMClient
 from .k8s_backend import K8sBackend
-from .constants import TOPOLOGY, HEALTHY_STATE
+from .constants import TOPOLOGY, HEALTHY_STATE, _ns, _NS_SUFFIX
 
 try:
     from ..models import AdversarialScenarioSpec, IncidentStep
@@ -303,6 +303,23 @@ Respond with ONLY this JSON (no markdown fences, no extra text):
 }}"""
 
 
+_BASE_NAMESPACES = ["payments", "frontend", "auth"]
+
+def _apply_ns_to_scenario(scenario: AdversarialScenarioSpec) -> AdversarialScenarioSpec:
+    """Rewrite all namespace references in a scenario to use the worker suffix."""
+    if not _NS_SUFFIX:
+        return scenario
+    scenario.namespace = _ns(scenario.namespace)
+    for base in _BASE_NAMESPACES:
+        suffixed = _ns(base)
+        for step in scenario.steps:
+            step.action = step.action.replace(f"-n {base}", f"-n {suffixed}")
+        scenario.fix_steps = [s.replace(f"-n {base}", f"-n {suffixed}") for s in scenario.fix_steps]
+        scenario.diagnosis_steps = [s.replace(f"-n {base}", f"-n {suffixed}") for s in scenario.diagnosis_steps]
+        scenario.verify_steps = [s.replace(f"-n {base}", f"-n {suffixed}") for s in scenario.verify_steps]
+    return scenario
+
+
 class AdversarialDesigner:
     """Uses an external LLM to design and inject multi-step K8s incidents."""
 
@@ -374,7 +391,7 @@ class AdversarialDesigner:
             params={},
         )
         logger.info(f"Warmup scenario selected: {scenario.name} (difficulty={difficulty:.2f})")
-        return scenario
+        return _apply_ns_to_scenario(scenario)
 
     def _design_llm(self, skill_profile: dict, difficulty: float) -> AdversarialScenarioSpec:
         """Use the LLM to design a harder incident based on agent's skill gaps."""
@@ -415,10 +432,10 @@ Previously solved scenarios: {list(skill_profile.keys()) if skill_profile else "
             scenario = self._parse_scenario(data, difficulty)
             logger.info(f"Adversarial scenario designed: {scenario.name} (difficulty={scenario.difficulty}, "
                         f"faults={len(scenario.steps)}, fix_steps={len(scenario.fix_steps)})")
-            return scenario
+            return _apply_ns_to_scenario(scenario)
         except Exception as e:
             logger.error(f"AdversarialDesigner error: {e} — falling back to hardcoded scenario", exc_info=True)
-            return self._fallback_scenario(difficulty)
+            return _apply_ns_to_scenario(self._fallback_scenario(difficulty))
 
     # Commands the backend can actually execute
     _VALID_PREFIXES = ("kubectl set ", "kubectl patch ", "kubectl scale ", "kubectl delete ", "kubectl rollout ")
