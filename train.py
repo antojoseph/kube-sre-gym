@@ -26,6 +26,12 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
+
+# Lock for vLLM generation — colocate mode is NOT thread-safe.
+# Multiple threads can run K8s operations in parallel, but generation
+# must be serialized to avoid vLLM scheduler KeyError race condition.
+_vllm_lock = Lock()
 
 # Help PyTorch reuse fragmented GPU memory (critical for TRL+vLLM colocate on 80GB)
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -355,8 +361,9 @@ def rollout_once(
         ]
         prompt_text = apply_chat_template(tokenizer, messages)
 
-        # Generate with vLLM via TRL
-        rollout_outputs = generate_rollout_completions(trainer, [prompt_text])[0]
+        # Generate with vLLM via TRL (serialized — colocate mode isn't thread-safe)
+        with _vllm_lock:
+            rollout_outputs = generate_rollout_completions(trainer, [prompt_text])[0]
         prompt_ids.extend(rollout_outputs["prompt_ids"])
         completion_ids.extend(rollout_outputs["completion_ids"])
         logprobs.extend(rollout_outputs["logprobs"])
