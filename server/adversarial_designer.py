@@ -510,7 +510,7 @@ Previously solved scenarios: {list(skill_profile.keys()) if skill_profile else "
             logger.error("All injection steps failed — no faults injected")
 
         # Let failures propagate through the cluster
-        wait_time = min(15, 5 + len(scenario.steps) * 3)
+        wait_time = min(8, 3 + len(scenario.steps) * 2)
         time.sleep(wait_time)
 
         scenario._inject_success_count = success_count

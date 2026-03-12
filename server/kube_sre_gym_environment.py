@@ -316,8 +316,8 @@ class KubeSreGymEnvironment(Environment):
                 for pod_name, info in pods.items():
                     pre_restarts[f"{ns}/{pod_name}"] = info["restarts"]
 
-            for poll in range(12):
-                time.sleep(5)
+            for poll in range(8):
+                time.sleep(2)
                 health = self.backend.check_health_detailed()
                 if is_multi_fault:
                     check_health = health

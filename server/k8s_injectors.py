@@ -68,7 +68,7 @@ class FailureInjector:
             d = self.apps_v1.read_namespaced_deployment(deploy, ns)
             d.spec.template.spec.containers[0].command = ["sh", "-c", "exit 1"]
             self.apps_v1.replace_namespaced_deployment(deploy, ns, d)
-            time.sleep(10)
+            time.sleep(5)
             return f"Injected CrashLoopBackOff on {deploy} in {ns}"
         except ApiException as e:
             return f"Error injecting crashloop: {e.reason}"
@@ -152,7 +152,7 @@ class FailureInjector:
                 failure_threshold=1,
             )
             self.apps_v1.replace_namespaced_deployment(deploy, ns, d)
-            time.sleep(12)  # wait for probe to kill pod at least once
+            time.sleep(6)  # wait for probe to kill pod at least once
             return f"Injected aggressive liveness probe on wrong port for {deploy} in {ns}"
         except ApiException as e:
             return f"Error injecting liveness kill: {e.reason}"
@@ -196,7 +196,7 @@ class FailureInjector:
                 if c.name == container_name:
                     c.image = f"{c.image.split(':')[0]}:v99.99.99-nonexistent"
             self.apps_v1.replace_namespaced_deployment(deploy, ns, d)
-            time.sleep(10)
+            time.sleep(5)
             return f"Injected stuck rollout on {deploy} in {ns}"
         except ApiException as e:
             return f"Error injecting stuck rollout: {e.reason}"
