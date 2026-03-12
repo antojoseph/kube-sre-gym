@@ -17,6 +17,7 @@ set -euo pipefail
 NUM_WORKERS=${1:-8}
 MODEL_ID="Qwen/Qwen3-8B"
 JUDGE_MODEL="Qwen/Qwen3.5-9B"
+JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-262144}
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
@@ -26,6 +27,7 @@ echo "Multi-GPU DDP Training (4 GPUs)"
 echo "  Agent: ${MODEL_ID} (GPU 7, trl vllm-serve)"
 echo "  Train: GPUs 0-3 (4-GPU DDP)"
 echo "  Judge: ${JUDGE_MODEL} (GPU 6, local vLLM)"
+echo "  Judge context: ${JUDGE_MAX_MODEL_LEN}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
 echo "=========================================="
 
@@ -60,7 +62,7 @@ tmux new-window -t sre-opt -n "agent-vllm" \
        2>&1 | tee /tmp/agent_vllm.log; exec bash"
 
 for attempt in $(seq 1 120); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${AGENT_PORT}/health/" 2>/dev/null)
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${AGENT_PORT}/health/" 2>/dev/null || true)
     if [ "$code" = "200" ]; then echo "  Agent vLLM: READY (${attempt}x5s)"; break; fi
     [ "$attempt" -eq 120 ] && echo "  TIMEOUT" && exit 1
     sleep 5
@@ -79,13 +81,14 @@ tmux new-window -t sre-opt -n "agent-watchdog" \
 
 # ---- Step 2: Judge vLLM on GPU 6 ----
 echo "[2/4] Starting judge vLLM (GPU 6)..."
+echo "  Judge config: model=${JUDGE_MODEL} max_model_len=${JUDGE_MAX_MODEL_LEN}"
 > /tmp/judge_vllm.log
 tmux new-window -t sre-opt -n "judge-vllm" \
     "source ~/judge-venv/bin/activate && \
      CUDA_VISIBLE_DEVICES=6 python -m vllm.entrypoints.openai.api_server \
        --model ${JUDGE_MODEL} \
        --port ${JUDGE_PORT} \
-       --max-model-len 2048 \
+       --max-model-len ${JUDGE_MAX_MODEL_LEN} \
        --gpu-memory-utilization 0.6 \
        --dtype bfloat16 \
        --enable-prefix-caching \
