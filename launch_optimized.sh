@@ -53,10 +53,10 @@ tmux new-window -t sre-opt -n "agent-vllm" \
        --enable_prefix_caching true \
        2>&1 | tee /tmp/agent_vllm.log; exec bash"
 
-# ---- Judge vLLM server (GPU 2) ----
+# ---- Judge vLLM server (GPU 2) — uses separate venv with latest vLLM ----
 echo "Starting judge vLLM (Qwen3.5-9B on GPU 2)..."
 tmux new-window -t sre-opt -n "judge-vllm" \
-    "cd ~/kube-sre-gym && source .venv/bin/activate && \
+    "source ~/judge-venv/bin/activate && \
      CUDA_VISIBLE_DEVICES=2 python -m vllm.entrypoints.openai.api_server \
        --model ${JUDGE_MODEL} \
        --port ${JUDGE_VLLM_PORT} \
