@@ -99,9 +99,10 @@ for i in $(seq 0 $((NUM_WORKERS - 1))); do
 done
 
 # ---- GRPO Training (colocate mode — proven stable) ----
-echo "Starting GRPO training (colocate mode on GPU 0)..."
+echo "Starting GRPO training (colocate mode on GPU 0 only)..."
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
+     export CUDA_VISIBLE_DEVICES=0 && \
      export WANDB_API_KEY=${WANDB_API_KEY:-} && \
      export WANDB_PROJECT=kube-sre-gym && \
      python train.py \
