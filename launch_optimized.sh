@@ -1,15 +1,16 @@
 #!/bin/bash
-# launch_optimized.sh — Multi-GPU training with local judge
+# launch_optimized.sh — Multi-GPU DDP training with local judge
 #
 # GPU allocation:
-#   GPU 0:      Agent vLLM (trl vllm-serve, TP=1)
-#   GPUs 1-4,6-7: GRPO training (6-GPU DDP via torchrun)
-#   GPU 5:      Judge vLLM (Qwen3.5-9B, separate venv)
+#   GPUs 0-3: GRPO training (4-GPU DDP, contiguous)
+#   GPU 6:    Judge vLLM (Qwen3.5-9B, separate venv)
+#   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve)
+#   GPUs 4-5: Available
 #
-# Architecture:
-#   - rollout_func runs on rank 0 only, broadcasts to ranks 1-3
-#   - vLLM weight sync via HTTP (/update_named_param/)
-#   - Judge inference 100% local (no OpenAI API)
+# Key insight: training GPUs must be CONTIGUOUS (0-3) for clean NCCL.
+# vLLM server on GPU 7, judge on GPU 6 — out of the way.
+# NCCL watchdog disabled because rollouts take 10+ minutes
+# (ranks 1-3 idle during rank 0's rollout_func).
 
 set -euo pipefail
 
@@ -19,14 +20,12 @@ JUDGE_MODEL="Qwen/Qwen3.5-9B"
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
-TRAIN_GPUS="2,3,4,6"
-NUM_TRAIN_GPUS=4
 
 echo "=========================================="
-echo "Multi-GPU GRPO Training"
-echo "  Agent: ${MODEL_ID} (GPU 0, trl vllm-serve)"
-echo "  Train: GPUs ${TRAIN_GPUS} (${NUM_TRAIN_GPUS}-GPU DDP)"
-echo "  Judge: ${JUDGE_MODEL} (GPU 5, local vLLM)"
+echo "Multi-GPU DDP Training (4 GPUs)"
+echo "  Agent: ${MODEL_ID} (GPU 7, trl vllm-serve)"
+echo "  Train: GPUs 0-3 (4-GPU DDP)"
+echo "  Judge: ${JUDGE_MODEL} (GPU 6, local vLLM)"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
 echo "=========================================="
 
@@ -35,20 +34,23 @@ source .venv/bin/activate
 
 # Kill existing
 tmux kill-session -t sre-opt 2>/dev/null || true
+tmux kill-server 2>/dev/null || true
 sleep 1
-pkill -f "vllm" 2>/dev/null || true
-pkill -f "uvicorn server.app" 2>/dev/null || true
-pkill -f "train.py" 2>/dev/null || true
+pkill -9 -f "vllm\|uvicorn server.app\|train.py\|torchrun" 2>/dev/null || true
 sleep 3
+# Clear any orphaned GPU memory
+nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | xargs -r kill -9 2>/dev/null || true
+sleep 2
 
 tmux new-session -d -s sre-opt -n "monitor" \
     "watch -n 5 'nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader; echo; grep \"Episode\" /tmp/train.log 2>/dev/null | tail -5'"
 
-# ---- Agent vLLM (GPU 0, trl vllm-serve) ----
-echo "Starting agent vLLM (GPU 0)..."
+# ---- Step 1: Agent vLLM on GPU 7 ----
+echo "[1/4] Starting agent vLLM (GPU 7)..."
+> /tmp/agent_vllm.log
 tmux new-window -t sre-opt -n "agent-vllm" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
-     CUDA_VISIBLE_DEVICES=0 trl vllm-serve \
+     CUDA_VISIBLE_DEVICES=7 trl vllm-serve \
        --model ${MODEL_ID} \
        --tensor_parallel_size 1 \
        --port ${AGENT_PORT} \
@@ -56,11 +58,19 @@ tmux new-window -t sre-opt -n "agent-vllm" \
        --gpu_memory_utilization 0.9 \
        2>&1 | tee /tmp/agent_vllm.log; exec bash"
 
-# ---- Judge vLLM (GPU 5, separate venv) ----
-echo "Starting judge vLLM (GPU 5)..."
+for attempt in $(seq 1 120); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${AGENT_PORT}/health/" 2>/dev/null)
+    if [ "$code" = "200" ]; then echo "  Agent vLLM: READY (${attempt}x5s)"; break; fi
+    [ "$attempt" -eq 120 ] && echo "  TIMEOUT" && exit 1
+    sleep 5
+done
+
+# ---- Step 2: Judge vLLM on GPU 6 ----
+echo "[2/4] Starting judge vLLM (GPU 6)..."
+> /tmp/judge_vllm.log
 tmux new-window -t sre-opt -n "judge-vllm" \
     "source ~/judge-venv/bin/activate && \
-     CUDA_VISIBLE_DEVICES=5 python -m vllm.entrypoints.openai.api_server \
+     CUDA_VISIBLE_DEVICES=6 python -m vllm.entrypoints.openai.api_server \
        --model ${JUDGE_MODEL} \
        --port ${JUDGE_PORT} \
        --max-model-len 2048 \
@@ -69,29 +79,19 @@ tmux new-window -t sre-opt -n "judge-vllm" \
        --enable-prefix-caching \
        2>&1 | tee /tmp/judge_vllm.log; exec bash"
 
-# ---- Wait for vLLM servers ----
-echo "Waiting for vLLM servers..."
-for attempt in $(seq 1 120); do
-    if curl -s -o /dev/null -w '%{http_code}' "http://localhost:${AGENT_PORT}/health/" 2>/dev/null | grep -q 200; then
-        echo "  Agent (port ${AGENT_PORT}): READY"
-        break
-    fi
-    [ "$attempt" -eq 120 ] && echo "ERROR: Agent vLLM timeout" && exit 1
-    sleep 5
-done
 for attempt in $(seq 1 120); do
     if curl -s "http://localhost:${JUDGE_PORT}/v1/models" 2>/dev/null | grep -q "id"; then
-        echo "  Judge (port ${JUDGE_PORT}): READY"
-        break
+        echo "  Judge vLLM: READY (${attempt}x5s)"; break
     fi
-    [ "$attempt" -eq 120 ] && echo "ERROR: Judge vLLM timeout" && exit 1
+    [ "$attempt" -eq 120 ] && echo "  TIMEOUT" && exit 1
     sleep 5
 done
 
-# ---- OpenEnv workers ----
-echo "Starting ${NUM_WORKERS} env workers..."
+# ---- Step 3: Env workers ----
+echo "[3/4] Starting ${NUM_WORKERS} env workers..."
 for i in $(seq 0 $((NUM_WORKERS - 1))); do
     PORT=$((BASE_ENV_PORT + i))
+    > /tmp/openenv_${i}.log
     tmux new-window -t sre-opt -n "env-${i}" \
         "cd ~/kube-sre-gym && source .venv/bin/activate && \
          export WORKER_ID=${i} && \
@@ -103,7 +103,7 @@ for i in $(seq 0 $((NUM_WORKERS - 1))); do
          python -m uvicorn server.app:app --host 0.0.0.0 --port ${PORT} \
          2>&1 | tee /tmp/openenv_${i}.log; exec bash"
 done
-sleep 15
+sleep 20
 ok=0
 for i in $(seq 0 $((NUM_WORKERS - 1))); do
     PORT=$((BASE_ENV_PORT + i))
@@ -113,17 +113,20 @@ for i in $(seq 0 $((NUM_WORKERS - 1))); do
     done
 done
 echo "  ${ok}/${NUM_WORKERS} env workers UP"
+[ "$ok" -lt "$NUM_WORKERS" ] && echo "  WARNING: not all workers started"
 
-# ---- GRPO Training (4-GPU DDP via torchrun) ----
-echo "Starting ${NUM_TRAIN_GPUS}-GPU training on GPUs ${TRAIN_GPUS}..."
+# ---- Step 4: Training (4-GPU DDP on GPUs 0-3) ----
+echo "[4/4] Starting 4-GPU DDP training (GPUs 0-3)..."
+> /tmp/train.log
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
      export WANDB_API_KEY=${WANDB_API_KEY:-} && \
      export WANDB_PROJECT=kube-sre-gym && \
-     export NCCL_TIMEOUT=3600 && \
-     export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=3600 && \
-     CUDA_VISIBLE_DEVICES=${TRAIN_GPUS} torchrun \
-       --nproc_per_node=${NUM_TRAIN_GPUS} \
+     export TORCH_NCCL_ENABLE_MONITORING=0 && \
+     export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200 && \
+     export NCCL_P2P_DISABLE=0 && \
+     CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun \
+       --nproc_per_node=4 \
        --master_port=29500 \
        train.py \
        --model-id ${MODEL_ID} \
@@ -143,10 +146,10 @@ echo ""
 echo "=========================================="
 echo "All launched in tmux 'sre-opt'"
 echo ""
-echo "  GPU 0:   Agent vLLM (port ${AGENT_PORT})"
-echo "  GPUs 1-4: Training (${NUM_TRAIN_GPUS}-GPU DDP)"
-echo "  GPU 5:   Judge vLLM (port ${JUDGE_PORT})"
-echo "  ${NUM_WORKERS} env workers on ports ${BASE_ENV_PORT}-$((BASE_ENV_PORT + NUM_WORKERS - 1))"
+echo "  GPUs 0-3: Training (4-GPU DDP)"
+echo "  GPU 6:    Judge (${JUDGE_MODEL})"
+echo "  GPU 7:    Agent (${MODEL_ID})"
+echo "  ${NUM_WORKERS} env workers (ports ${BASE_ENV_PORT}-$((BASE_ENV_PORT+NUM_WORKERS-1)))"
 echo ""
 echo "  tmux attach -t sre-opt"
 echo "  tail -f /tmp/train.log"
