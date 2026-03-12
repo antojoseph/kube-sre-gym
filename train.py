@@ -681,11 +681,17 @@ def main() -> None:
                 max_turns=args.max_turns,
             )
 
-        # Parallel episodes across env workers
+        # Parallel episodes across env workers, in batches of num_workers.
+        # Each env can only handle one episode at a time (WebSocket not thread-safe),
+        # so we process num_workers episodes in parallel, then the next batch.
+        episodes = []
         if num_workers > 1:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=num_workers) as pool:
-                episodes = list(pool.map(_run_one, enumerate(prompts)))
+            indexed = list(enumerate(prompts))
+            for batch_start in range(0, len(indexed), num_workers):
+                batch = indexed[batch_start:batch_start + num_workers]
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    episodes.extend(pool.map(_run_one, batch))
         else:
             episodes = [_run_one((i, p)) for i, p in enumerate(prompts)]
 
