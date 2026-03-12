@@ -17,9 +17,15 @@ __pycache__/
 dist/
 build/
 .eggs/
+.venv/
+judge-venv/
 
 # OpenEnv outputs
 outputs/
+*.jsonl
+
+# W&B
+wandb/
 
 # IDE
 .vscode/
