@@ -17,7 +17,7 @@ MODEL_ID="Qwen/Qwen3-8B"
 JUDGE_MODEL="Qwen/Qwen3-4B"
 AGENT_VLLM_PORT=8001
 JUDGE_VLLM_PORT=8002
-BASE_ENV_PORT=8000
+BASE_ENV_PORT=8010
 
 echo "=========================================="
 echo "Optimized GRPO Training"
