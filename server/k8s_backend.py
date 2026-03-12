@@ -292,17 +292,15 @@ class K8sBackend:
                 except ApiException as e:
                     logger.error(f"Failed to reset {deploy_name} in {ns}: {e.reason}")
 
-            # Delete ALL pods so old ReplicaSets don't linger with stale specs.
-            # The deployment controller recreates them from the new (patched) RS.
-            try:
-                pods = self.v1.list_namespaced_pod(ns)
-                for p in pods.items:
-                    try:
-                        self.v1.delete_namespaced_pod(p.metadata.name, ns)
-                    except ApiException:
-                        pass
-            except ApiException:
-                pass
+            # Trigger a rollout restart so the deployment controller gradually replaces
+            # pods with the new (patched) spec. This avoids the pod count spike from
+            # deleting all pods at once, which was causing "Too many pods" scheduling
+            # failures with 8 parallel workers.
+            for deploy_name_restart in deployments:
+                try:
+                    self.commands.rollout_restart(deploy_name_restart, ns)
+                except Exception:
+                    pass
 
             # Clean up injected resource quotas
             try:
@@ -344,17 +342,6 @@ class K8sBackend:
                         p.metadata.name: _pod_status(p)
                         for p in pods.items
                     }
-                    # Aggressively delete broken pods on every poll — old RS pods
-                    # may still linger from previous episodes
-                    for p in pods.items:
-                        status = _pod_status(p)
-                        if status not in ("Running", "Completed", "ContainerCreating",
-                                          "PodInitializing", "Terminating"):
-                            try:
-                                self.v1.delete_namespaced_pod(p.metadata.name, ns)
-                                logger.info(f"Reset: deleted broken pod {p.metadata.name} ({status}) in {ns}")
-                            except ApiException:
-                                pass
                 except ApiException:
                     health[ns] = {}
 
