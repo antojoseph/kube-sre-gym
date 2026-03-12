@@ -13,7 +13,7 @@ import time
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
-from .constants import APP_NAMESPACES, HEALTHY_STATE, RESET_POLL_INTERVAL, RESET_MAX_POLLS
+from .constants import APP_NAMESPACES, HEALTHY_STATE, RESET_POLL_INTERVAL, RESET_MAX_POLLS, INJECTED_TAINT_KEY
 from .k8s_commands import CommandHandler, _pod_status
 from .k8s_injectors import FailureInjector
 
@@ -137,8 +137,22 @@ class K8sBackend:
 
         Uses HEALTHY_STATE to patch deployments back to known-good config via K8s API.
         For hackathon namespace (not in HEALTHY_STATE), falls back to kubectl apply.
-        Also clears injected resource quotas and bad liveness probes.
+        Also clears injected resource quotas, node taints, and network policies.
         """
+        # Step 0: Remove injected node taints BEFORE anything else.
+        # If a taint is present, no new pods can schedule.
+        try:
+            nodes = self.v1.list_node()
+            for node in nodes.items:
+                if node.spec.taints:
+                    cleaned = [t for t in node.spec.taints if t.key != INJECTED_TAINT_KEY]
+                    if len(cleaned) != len(node.spec.taints):
+                        body = {"spec": {"taints": cleaned if cleaned else None}}
+                        self.v1.patch_node(node.metadata.name, body)
+                        logger.info(f"Removed {INJECTED_TAINT_KEY} taint from {node.metadata.name}")
+        except ApiException as e:
+            logger.warning(f"Failed to clean node taints: {e.reason}")
+
         # Step 1: Reset core namespaces (payments, frontend, auth) via HEALTHY_STATE
         for ns, deployments in HEALTHY_STATE.items():
             try:
@@ -155,32 +169,53 @@ class K8sBackend:
                     continue
 
                 try:
-                    probe_spec = spec.get("liveness_probe")
+                    liveness_spec = spec.get("liveness_probe")
+                    readiness_spec = spec.get("readiness_probe")
+                    req_spec = spec.get("requests", {"cpu": "50m", "memory": "64Mi"})
                     for c in deploy.spec.template.spec.containers:
                         c.image = spec["image"]
                         if not c.resources:
                             c.resources = client.V1ResourceRequirements()
                         c.resources.limits = {"memory": spec["memory_limit"]}
-                        c.resources.requests = {"cpu": "50m", "memory": "64Mi"}
+                        c.resources.requests = dict(req_spec)
                         c.env = [client.V1EnvVar(name=k, value=v)
                                  for k, v in spec["env"].items()]
-                        c.command = spec.get("command")  # None if not in HEALTHY_STATE
-                        c.args = spec.get("args")        # None if not in HEALTHY_STATE
-                        # Restore liveness probe from HEALTHY_STATE
-                        if probe_spec:
+                        c.command = spec.get("command")
+                        c.args = spec.get("args")
+                        # Restore liveness probe
+                        if liveness_spec:
                             c.liveness_probe = client.V1Probe(
                                 http_get=client.V1HTTPGetAction(
-                                    path=probe_spec["path"],
-                                    port=probe_spec["port"],
+                                    path=liveness_spec["path"],
+                                    port=liveness_spec["port"],
                                 ),
                                 initial_delay_seconds=10,
                                 period_seconds=10,
                             )
                         elif c.liveness_probe:
-                            # Deployment shouldn't have a probe — remove any injected one
                             c.liveness_probe = None
+                        # Restore readiness probe
+                        if readiness_spec:
+                            c.readiness_probe = client.V1Probe(
+                                http_get=client.V1HTTPGetAction(
+                                    path=readiness_spec["path"],
+                                    port=readiness_spec["port"],
+                                ),
+                                initial_delay_seconds=3,
+                                period_seconds=5,
+                            )
+                        elif c.readiness_probe:
+                            c.readiness_probe = None
 
                     deploy.spec.replicas = spec["replicas"]
+                    # Restore default rolling update strategy
+                    deploy.spec.strategy = client.V1DeploymentStrategy(
+                        type="RollingUpdate",
+                        rolling_update=client.V1RollingUpdateDeployment(
+                            max_unavailable="25%",
+                            max_surge="25%",
+                        ),
+                    )
                     self.apps_v1.replace_namespaced_deployment(deploy_name, ns, deploy)
                     logger.info(f"Reset {deploy_name} in {ns} to healthy state")
                 except ApiException as e:
@@ -204,6 +239,16 @@ class K8sBackend:
                 for q in quotas.items:
                     self.v1.delete_namespaced_resource_quota(q.metadata.name, ns)
                     logger.info(f"Removed quota '{q.metadata.name}' from {ns}")
+            except ApiException:
+                pass
+
+            # Clean up injected network policies
+            try:
+                net_v1 = client.NetworkingV1Api()
+                policies = net_v1.list_namespaced_network_policy(ns)
+                for p in policies.items:
+                    net_v1.delete_namespaced_network_policy(p.metadata.name, ns)
+                    logger.info(f"Removed networkpolicy '{p.metadata.name}' from {ns}")
             except ApiException:
                 pass
 
@@ -272,10 +317,11 @@ class K8sBackend:
         return health
 
     def check_health_detailed(self) -> dict:
-        """Return {namespace: {pod_name: {status, restarts, oom_killed}}} for all app namespaces.
+        """Return {namespace: {pod_name: {status, restarts, oom_killed, ready}}} for all app namespaces.
 
         Used by the environment to detect OOM-flapping pods that briefly appear Running
-        before getting killed again.
+        before getting killed again, and pods that are Running but not Ready
+        (e.g., broken readiness probe).
         """
         health = {}
         for ns in self.app_namespaces:
@@ -292,10 +338,14 @@ class K8sBackend:
                         and cs.last_state.terminated.reason == "OOMKilled"
                         for cs in (p.status.container_statuses or [])
                     )
+                    ready = all(
+                        cs.ready for cs in (p.status.container_statuses or [])
+                    ) if p.status.container_statuses else False
                     health[ns][p.metadata.name] = {
                         "status": _pod_status(p),
                         "restarts": restarts,
                         "oom_killed": oom_killed,
+                        "ready": ready,
                     }
             except ApiException as e:
                 logger.error(f"check_health_detailed: failed for '{ns}': {e.reason}")

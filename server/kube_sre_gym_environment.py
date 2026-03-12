@@ -202,22 +202,34 @@ class KubeSreGymEnvironment(Environment):
             return
 
         for i in range(INJECT_VISIBILITY_MAX_POLLS):
-            health = self.backend.check_health()
-            # Only check the affected namespace to avoid false positives
-            # from stale broken pods in other namespaces
+            health = self.backend.check_health_detailed()
+            # Only check the affected namespace
             if affected_ns and affected_ns in health:
                 check_health = {affected_ns: health[affected_ns]}
             else:
                 check_health = health
-            unhealthy = [
-                f"{ns}/{pod}"
-                for ns, pods in check_health.items()
-                for pod, status in pods.items()
-                if status not in ("Running", "Completed")
-            ]
-            if unhealthy:
-                logger.info(f"Fault visible after {i + 1} polls: {unhealthy[:3]}")
-                return
+
+            if fault_type == "readiness_probe":
+                # For readiness probe faults, pods are Running but not Ready
+                not_ready = [
+                    f"{ns}/{pod}"
+                    for ns, pods in check_health.items()
+                    for pod, info in pods.items()
+                    if info["status"] == "Running" and not info.get("ready", True)
+                ]
+                if not_ready:
+                    logger.info(f"Readiness fault visible after {i + 1} polls: {not_ready[:3]}")
+                    return
+            else:
+                unhealthy = [
+                    f"{ns}/{pod}"
+                    for ns, pods in check_health.items()
+                    for pod, info in pods.items()
+                    if info["status"] not in ("Running", "Completed")
+                ]
+                if unhealthy:
+                    logger.info(f"Fault visible after {i + 1} polls: {unhealthy[:3]}")
+                    return
             time.sleep(INJECT_VISIBILITY_INTERVAL)
 
         logger.warning(
@@ -245,7 +257,9 @@ class KubeSreGymEnvironment(Environment):
         # Detect mutation commands as implicit fixes even without "fix:" prefix
         # This ensures the post-fix health check runs when the agent applies a fix
         _MUTATION_PATTERNS = ("kubectl set ", "kubectl patch ", "kubectl scale ",
-                              "kubectl rollout restart")
+                              "kubectl rollout restart", "kubectl rollout undo",
+                              "kubectl taint ", "kubectl delete networkpolicy",
+                              "kubectl delete resourcequota")
         if not is_fix and any(exec_cmd.startswith(p) for p in _MUTATION_PATTERNS):
             is_fix = True
 
@@ -318,8 +332,13 @@ class KubeSreGymEnvironment(Environment):
                     for name, info in pods.items()
                 ]
                 total_count = len(all_pods)
-                healthy_count = sum(1 for _, info in all_pods
-                                    if info["status"] in ("Running", "Completed"))
+                # Pods must be both Running AND Ready (not just Running).
+                # A pod with a broken readiness probe is Running but not Ready.
+                healthy_count = sum(
+                    1 for _, info in all_pods
+                    if (info["status"] == "Completed") or
+                       (info["status"] == "Running" and info.get("ready", True))
+                )
                 starting_count = sum(1 for _, info in all_pods
                                      if info["status"] in STARTING_STATES)
                 restarts_increased = any(

@@ -24,16 +24,21 @@ logger = logging.getLogger(__name__)
 # ---- Fault type difficulty tiers ----
 FAULT_TIERS = {
     # Tier 1 (easy, difficulty 0.0-0.3): obvious symptoms, single step fix
-    "oom_kill":        {"tier": 1, "min_difficulty": 0.0},
-    "crashloop":       {"tier": 1, "min_difficulty": 0.0},
-    "image_pull":      {"tier": 1, "min_difficulty": 0.0},
-    # Tier 2 (medium, difficulty 0.3-0.6): requires investigation
-    "bad_config":       {"tier": 2, "min_difficulty": 0.3},
-    "scale_zero":       {"tier": 2, "min_difficulty": 0.3},
-    # Tier 3 (hard, difficulty 0.6+): requires deeper investigation
-    "resource_quota":  {"tier": 3, "min_difficulty": 0.6},
-    # Tier 4 (adversarial, difficulty 0.6+): LLM-designed faults
-    "adversarial":     {"tier": 4, "min_difficulty": 0.6},
+    "oom_kill":           {"tier": 1, "min_difficulty": 0.0},
+    "crashloop":          {"tier": 1, "min_difficulty": 0.0},
+    "image_pull":         {"tier": 1, "min_difficulty": 0.0},
+    # Tier 2 (medium, difficulty 0.3-0.6): requires reading events/describe
+    "bad_config":         {"tier": 2, "min_difficulty": 0.3},
+    "scale_zero":         {"tier": 2, "min_difficulty": 0.3},
+    "readiness_probe":    {"tier": 2, "min_difficulty": 0.3},
+    "liveness_kill":      {"tier": 2, "min_difficulty": 0.3},
+    "pending_resources":  {"tier": 2, "min_difficulty": 0.3},
+    # Tier 3 (hard, difficulty 0.6+): requires understanding K8s mechanics
+    "resource_quota":     {"tier": 3, "min_difficulty": 0.6},
+    "stuck_rollout":      {"tier": 3, "min_difficulty": 0.6},
+    "node_taint":         {"tier": 3, "min_difficulty": 0.6},
+    # Tier 4 (adversarial, difficulty 0.6+): LLM-designed compound faults
+    "adversarial":        {"tier": 4, "min_difficulty": 0.6},
 }
 
 MASTERY_THRESHOLD = 0.7   # 70% success rate = mastered

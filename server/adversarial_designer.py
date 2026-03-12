@@ -113,7 +113,7 @@ WARMUP_SCENARIOS = [
         "namespace": "payments",
         "deployment": "payment-api",
         "root_cause": "payment-api container command changed to exit 1, CrashLoopBackOff",
-        "alert_message": "CRITICAL: payment-api CrashLoopBackOff, payment processing down",
+        "alert_message": "CRITICAL [payments] payment-api: 0 healthy endpoints, SLO breach on /api/pay",
         "correct_fix_description": "Rollout restart payment-api to restore original command",
         "steps": [{"action": "kubectl patch deployment/payment-api -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-api\",\"command\":[\"sh\",\"-c\",\"exit 1\"]}]}}}}'",
                     "effect": "payment-api crashes on startup with exit code 1"}],
@@ -122,6 +122,52 @@ WARMUP_SCENARIOS = [
         "verify_steps": ["kubectl get pods -n payments"],
         "red_herrings": [],
         "expected_observation_hints": ["CrashLoopBackOff", "Error"],
+    },
+    # ---- New realistic scenarios ----
+    {
+        "name": "readiness-probe-payment-gateway",
+        "namespace": "payments",
+        "deployment": "payment-gateway",
+        "root_cause": "Readiness probe path changed to /healthz/nonexistent — pods Running but 0/1 Ready, service has 0 endpoints",
+        "alert_message": "CRITICAL [payments] payment-gateway: 503 Service Unavailable, pods appear running but no traffic reaching backends",
+        "correct_fix_description": "Remove or fix the broken readiness probe on payment-gateway",
+        "steps": [{"action": "kubectl patch deployment/payment-gateway -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-gateway\",\"readinessProbe\":{\"httpGet\":{\"path\":\"/healthz/nonexistent\",\"port\":80},\"initialDelaySeconds\":1,\"periodSeconds\":2,\"failureThreshold\":1}}]}}}}'",
+                    "effect": "payment-gateway pods Running but 0/1 Ready, no endpoints"}],
+        "diagnosis_steps": ["kubectl get pods -n payments", "kubectl describe pod payment-gateway -n payments", "kubectl get endpoints -n payments"],
+        "fix_steps": ["kubectl patch deployment/payment-gateway -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-gateway\",\"readinessProbe\":null}]}}}}'"],
+        "verify_steps": ["kubectl get pods -n payments", "kubectl get endpoints -n payments"],
+        "red_herrings": ["pods show Running status which looks healthy"],
+        "expected_observation_hints": ["0/1", "READY", "Readiness probe failed", "<none>"],
+    },
+    {
+        "name": "liveness-kill-web-app",
+        "namespace": "frontend",
+        "deployment": "web-app",
+        "root_cause": "Liveness probe checking port 9999 but nginx listens on 80 — kubelet kills healthy pods",
+        "alert_message": "WARNING [frontend] web-app: pods restarting every 10s, CrashLoopBackOff, but no errors in application logs",
+        "correct_fix_description": "Remove or fix the liveness probe (currently checking port 9999, should be port 80)",
+        "steps": [{"action": "kubectl patch deployment/web-app -n frontend -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"web-app\",\"livenessProbe\":{\"httpGet\":{\"path\":\"/\",\"port\":9999},\"initialDelaySeconds\":2,\"periodSeconds\":3,\"failureThreshold\":1}}]}}}}'",
+                    "effect": "kubelet kills web-app pods due to liveness probe failure on wrong port"}],
+        "diagnosis_steps": ["kubectl get pods -n frontend", "kubectl describe pod web-app -n frontend", "kubectl logs web-app -n frontend"],
+        "fix_steps": ["kubectl patch deployment/web-app -n frontend -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"web-app\",\"livenessProbe\":null}]}}}}'"],
+        "verify_steps": ["kubectl get pods -n frontend"],
+        "red_herrings": ["CrashLoopBackOff suggests application bug but logs are clean"],
+        "expected_observation_hints": ["Liveness probe failed", "CrashLoopBackOff", "port 9999"],
+    },
+    {
+        "name": "pending-resources-payment-api",
+        "namespace": "payments",
+        "deployment": "payment-api",
+        "root_cause": "Resource requests set to 100 CPU / 512Gi memory — no node can satisfy the request",
+        "alert_message": "CRITICAL [payments] payment-api: 0 available replicas for 10min, deployment stuck, no pods running",
+        "correct_fix_description": "Reduce resource requests to cpu=50m, memory=64Mi",
+        "steps": [{"action": "kubectl set resources deployment/payment-api -n payments --requests=cpu=100,memory=512Gi --limits=cpu=100,memory=512Gi",
+                    "effect": "payment-api pods stuck Pending — Insufficient cpu"}],
+        "diagnosis_steps": ["kubectl get pods -n payments", "kubectl describe pod payment-api -n payments", "kubectl get events -n payments"],
+        "fix_steps": ["kubectl set resources deployment/payment-api -n payments --requests=cpu=50m,memory=64Mi --limits=memory=256Mi"],
+        "verify_steps": ["kubectl get pods -n payments"],
+        "red_herrings": ["Pending status might suggest node capacity issue rather than deployment misconfiguration"],
+        "expected_observation_hints": ["Pending", "Insufficient cpu", "Insufficient memory", "FailedScheduling"],
     },
 ]
 
@@ -178,6 +224,24 @@ Use ONLY these inject/fix pairs. These are the ONLY faults that reliably break p
    Inject: kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://wrong-host.invalid:5432/payments
    Fix:    kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments
    Symptoms: payment-worker CrashLoopBackOff, "host not found" in logs
+
+6. BROKEN READINESS PROBE — works on ANY deployment with an HTTP port
+   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","readinessProbe":{{"httpGet":{{"path":"/healthz/nonexistent","port":<port>}},"initialDelaySeconds":1,"periodSeconds":2,"failureThreshold":1}}}}]}}}}}}}}'
+   Fix:    kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","readinessProbe":null}}]}}}}}}}}'
+   Symptoms: pods Running but 0/1 Ready, service endpoints empty, 503 errors
+   Red herring: looks like a network issue but it's a probe misconfiguration
+
+7. LIVENESS PROBE ON WRONG PORT — works on ANY deployment
+   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","livenessProbe":{{"httpGet":{{"path":"/","port":9999}},"initialDelaySeconds":2,"periodSeconds":3,"failureThreshold":1}}}}]}}}}}}}}'
+   Fix:    kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","livenessProbe":null}}]}}}}}}}}'
+   Symptoms: pod restarts, CrashLoopBackOff, but application logs show clean startup
+   Red herring: looks like application crash but kubelet is killing healthy pods
+
+8. IMPOSSIBLE RESOURCE REQUESTS — works on ANY deployment
+   Inject: kubectl set resources deployment/<deploy> -n <ns> --requests=cpu=100,memory=512Gi --limits=cpu=100,memory=512Gi
+   Fix:    kubectl set resources deployment/<deploy> -n <ns> --requests=cpu=50m,memory=64Mi --limits=memory=256Mi
+   Symptoms: pods stuck Pending, "Insufficient cpu" / "Insufficient memory" events
+   Red herring: looks like cluster capacity issue but it's just one deployment's requests
 
 IMPORTANT: Do NOT use env var faults (DB_HOST, PORT, POSTGRES_DB) on any deployment
 other than payment-worker — other deployments ignore unknown env vars and stay Running.
