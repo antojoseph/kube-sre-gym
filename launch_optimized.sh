@@ -19,8 +19,8 @@ JUDGE_MODEL="Qwen/Qwen3.5-9B"
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
-TRAIN_GPUS="1,2,3,4,6,7"
-NUM_TRAIN_GPUS=6
+TRAIN_GPUS="2,3,4,6"
+NUM_TRAIN_GPUS=4
 
 echo "=========================================="
 echo "Multi-GPU GRPO Training"
@@ -120,6 +120,8 @@ tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
      export WANDB_API_KEY=${WANDB_API_KEY:-} && \
      export WANDB_PROJECT=kube-sre-gym && \
+     export NCCL_TIMEOUT=3600 && \
+     export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=3600 && \
      CUDA_VISIBLE_DEVICES=${TRAIN_GPUS} torchrun \
        --nproc_per_node=${NUM_TRAIN_GPUS} \
        --master_port=29500 \
