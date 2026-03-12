@@ -1,11 +1,10 @@
 #!/bin/bash
-# launch_optimized.sh — 8xH100 optimized training with local judge
+# launch_optimized.sh — Optimized training with local judge + 8 parallel workers
 #
 # GPU allocation:
-#   GPUs 0-1: Agent vLLM (Qwen3-8B, TP=2, port 8001)
-#   GPU 2:    Judge vLLM (Qwen3-4B, port 8002)
-#   GPU 3:    GRPO training (LoRA backward pass)
-#   GPUs 4-7: Reserved
+#   GPU 0:    Agent vLLM (Qwen3-8B, colocate mode via TRL)
+#   GPU 1:    Judge vLLM (Qwen3-4B, standalone server, port 8002)
+#   GPUs 2-7: Available
 #
 # Usage: ./launch_optimized.sh [NUM_WORKERS]
 #   NUM_WORKERS: parallel env workers (default: 8)
@@ -15,15 +14,13 @@ set -euo pipefail
 NUM_WORKERS=${1:-8}
 MODEL_ID="Qwen/Qwen3-8B"
 JUDGE_MODEL="Qwen/Qwen3-4B"
-AGENT_VLLM_PORT=8001
 JUDGE_VLLM_PORT=8002
 BASE_ENV_PORT=8010
 
 echo "=========================================="
 echo "Optimized GRPO Training"
-echo "  Agent: ${MODEL_ID} (GPUs 0-1, TP=2)"
-echo "  Judge: ${JUDGE_MODEL} (GPU 2, local)"
-echo "  Training: GPU 3"
+echo "  Agent: ${MODEL_ID} (colocate mode)"
+echo "  Judge: ${JUDGE_MODEL} (GPU 1, local, port ${JUDGE_VLLM_PORT})"
 echo "  Workers: ${NUM_WORKERS}"
 echo "=========================================="
 
@@ -38,27 +35,14 @@ pkill -f "uvicorn server.app" 2>/dev/null || true
 pkill -f "train.py" 2>/dev/null || true
 sleep 2
 
-tmux new-session -d -s sre-opt -n "monitor" "watch -n 5 'nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader; echo; grep \"Episode\" /tmp/train.log 2>/dev/null | tail -5'"
+tmux new-session -d -s sre-opt -n "monitor" \
+    "watch -n 5 'nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader; echo; grep \"Episode\" /tmp/train.log 2>/dev/null | tail -5'"
 
-# ---- Agent vLLM server (GPUs 0-1, TP=2) ----
-echo "Starting agent vLLM server (TP=2 on GPUs 0-1)..."
-tmux new-window -t sre-opt -n "agent-vllm" \
-    "cd ~/kube-sre-gym && source .venv/bin/activate && \
-     CUDA_VISIBLE_DEVICES=0,1 python -m vllm.entrypoints.openai.api_server \
-       --model ${MODEL_ID} \
-       --port ${AGENT_VLLM_PORT} \
-       --tensor-parallel-size 2 \
-       --max-model-len 4096 \
-       --gpu-memory-utilization 0.85 \
-       --dtype bfloat16 \
-       --enable-prefix-caching \
-       2>&1 | tee /tmp/agent_vllm.log; exec bash"
-
-# ---- Judge vLLM server (GPU 2) ----
-echo "Starting judge vLLM server (GPU 2)..."
+# ---- Judge vLLM server (GPU 1) ----
+echo "Starting judge vLLM server (GPU 1)..."
 tmux new-window -t sre-opt -n "judge-vllm" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
-     CUDA_VISIBLE_DEVICES=2 python -m vllm.entrypoints.openai.api_server \
+     CUDA_VISIBLE_DEVICES=1 python -m vllm.entrypoints.openai.api_server \
        --model ${JUDGE_MODEL} \
        --port ${JUDGE_VLLM_PORT} \
        --max-model-len 2048 \
@@ -67,21 +51,18 @@ tmux new-window -t sre-opt -n "judge-vllm" \
        --enable-prefix-caching \
        2>&1 | tee /tmp/judge_vllm.log; exec bash"
 
-# ---- Wait for vLLM servers ----
-echo "Waiting for vLLM servers to load models..."
-for PORT in ${AGENT_VLLM_PORT} ${JUDGE_VLLM_PORT}; do
-    for attempt in $(seq 1 120); do
-        if curl -s "http://localhost:${PORT}/v1/models" 2>/dev/null | grep -q "id"; then
-            echo "  vLLM port ${PORT}: READY"
-            break
-        fi
-        if [ "$attempt" -eq 120 ]; then
-            echo "  ERROR: vLLM port ${PORT} failed to start after 10min"
-            echo "  Check: tmux attach -t sre-opt"
-            exit 1
-        fi
-        sleep 5
-    done
+# ---- Wait for judge vLLM ----
+echo "Waiting for judge vLLM to load..."
+for attempt in $(seq 1 120); do
+    if curl -s "http://localhost:${JUDGE_VLLM_PORT}/v1/models" 2>/dev/null | grep -q "id"; then
+        echo "  Judge vLLM (port ${JUDGE_VLLM_PORT}): READY"
+        break
+    fi
+    if [ "$attempt" -eq 120 ]; then
+        echo "  ERROR: Judge vLLM failed to start"
+        exit 1
+    fi
+    sleep 5
 done
 
 # ---- OpenEnv server workers ----
@@ -116,11 +97,10 @@ for i in $(seq 0 $((NUM_WORKERS - 1))); do
     done
 done
 
-# ---- GRPO Training (GPU 3) ----
-echo "Starting GRPO training on GPU 3..."
+# ---- GRPO Training (colocate vLLM on GPU 0, training also on GPU 0) ----
+echo "Starting GRPO training (colocate mode)..."
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
-     export CUDA_VISIBLE_DEVICES=3 && \
      export WANDB_API_KEY=${WANDB_API_KEY:-} && \
      export WANDB_PROJECT=kube-sre-gym && \
      python train.py \
@@ -131,8 +111,9 @@ tmux new-window -t sre-opt -n "train" \
        --num-generations 16 \
        --gradient-accumulation-steps 4 \
        --max-steps 100 \
-       --vllm-mode server \
-       --vllm-server-url http://localhost:${AGENT_VLLM_PORT}/v1 \
+       --vllm-mode colocate \
+       --vllm-gpu-memory-utilization 0.6 \
+       --temperature 1.3 \
        --report-to wandb \
        2>&1 | tee /tmp/train.log; exec bash"
 
@@ -142,7 +123,6 @@ echo "All processes launched in tmux 'sre-opt'"
 echo ""
 echo "  tmux attach -t sre-opt          # attach"
 echo "  tail -f /tmp/train.log          # training"
-echo "  tail -f /tmp/agent_vllm.log     # agent vLLM"
 echo "  tail -f /tmp/judge_vllm.log     # judge vLLM"
 echo "  watch nvidia-smi                # GPU usage"
 echo "=========================================="
