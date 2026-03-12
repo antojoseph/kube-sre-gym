@@ -147,6 +147,9 @@ class LLMClient:
             kwargs["max_completion_tokens"] = max_tokens
         else:
             kwargs["max_tokens"] = max_tokens
+            # Disable thinking mode for Qwen3.5 models served by local vLLM.
+            # Without this, the model outputs chain-of-thought before JSON.
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
 
         for attempt in range(3):
             try:
