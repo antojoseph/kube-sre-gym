@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
@@ -191,7 +192,9 @@ def parse_args() -> argparse.Namespace:
         help="vLLM mode: colocate (1 GPU) or server (separate vLLM process)",
     )
     parser.add_argument("--vllm-server-url", default="http://localhost:8001", help="vLLM server URL (server mode)")
+    parser.add_argument("--vllm-server-timeout", type=float, default=60.0, help="Seconds to wait for the vLLM server")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.5, help="vLLM GPU memory fraction (0.0-1.0)")
+    parser.add_argument("--max-prompt-tokens", type=int, default=3072, help="Hard cap for rendered prompt tokens")
     parser.add_argument("--temperature", type=float, default=1.3)  # T>1 for 8B+ models to prevent premature convergence
     parser.add_argument("--logging-steps", type=int, default=1)
     parser.add_argument("--lora-r", type=int, default=64, help="LoRA rank")
@@ -212,7 +215,13 @@ def sanitize_name(name: str) -> str:
     return name.replace("/", "-")
 
 
-def format_observation(obs) -> str:
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "... (truncated)"
+
+
+def format_observation(obs, *, include_cluster_status: bool = True) -> str:
     """Format observation into agent-readable text."""
     command_output = getattr(obs, "command_output", "") or ""
     cluster_status = getattr(obs, "cluster_status_summary", "") or ""
@@ -220,10 +229,9 @@ def format_observation(obs) -> str:
     steps = getattr(obs, "steps_taken", 0)
     max_steps = getattr(obs, "max_steps", 15)
 
-    text = f"""{command_output}
-
-CURRENT CLUSTER STATUS:
-{cluster_status}"""
+    text = command_output
+    if include_cluster_status and cluster_status:
+        text += f"\n\nCURRENT CLUSTER STATUS:\n{cluster_status}"
 
     if hint:
         text += f"\n\nHINT: {hint}"
@@ -237,24 +245,90 @@ CURRENT CLUSTER STATUS:
     return text
 
 
-def format_history(history: list[dict]) -> str:
+def format_history(
+    history: list[dict],
+    *,
+    max_entries: int = 6,
+    max_output_chars: int = 160,
+    max_feedback_chars: int = 160,
+) -> str:
     """Format conversation history into a condensed summary for the agent."""
     if not history:
         return ""
     lines = ["PREVIOUS COMMANDS AND RESULTS:"]
-    for entry in history:
+    for entry in history[-max_entries:]:
         cmd = entry["command"]
-        output = entry["output"]
-        reward = entry.get("reward", 0.0)
-        feedback = entry.get("feedback", "")
-        # Truncate long outputs but keep enough context
-        if len(output) > 300:
-            output = output[:300] + "... (truncated)"
+        output = _truncate_text(entry.get("output", ""), max_output_chars)
+        feedback = _truncate_text(entry.get("feedback", ""), max_feedback_chars)
         lines.append(f"$ {cmd}")
         lines.append(f"  Output: {output}")
         if feedback:
             lines.append(f"  Feedback: {feedback}")
     return "\n".join(lines)
+
+
+def count_prompt_tokens(tokenizer, prompt_text: str) -> int:
+    return len(tokenizer(prompt_text, add_special_tokens=False)["input_ids"])
+
+
+def build_bounded_prompt(
+    tokenizer,
+    system_prompt: str,
+    observation,
+    conversation_history: list[dict],
+    *,
+    max_prompt_tokens: int,
+) -> dict[str, object]:
+    history_slice = conversation_history[-6:]
+    include_cluster_status = True
+
+    while True:
+        history_text = format_history(
+            history_slice,
+            max_entries=6,
+            max_output_chars=160,
+            max_feedback_chars=160,
+        )
+        obs_text = format_observation(observation, include_cluster_status=include_cluster_status)
+        if history_text:
+            user_prompt = f"{history_text}\n\n---\n\nCURRENT OBSERVATION:\n{obs_text}"
+        else:
+            user_prompt = obs_text
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        prompt_text = apply_chat_template(tokenizer, messages)
+        prompt_tokens = count_prompt_tokens(tokenizer, prompt_text)
+        snapshot_chars = len(getattr(observation, "cluster_status_summary", "") or "") if include_cluster_status else 0
+
+        if prompt_tokens <= max_prompt_tokens:
+            return {
+                "prompt_text": prompt_text,
+                "prompt_tokens": prompt_tokens,
+                "history_entries": len(history_slice),
+                "cluster_status_included": include_cluster_status,
+                "snapshot_chars": snapshot_chars,
+                "over_budget": False,
+            }
+
+        if history_slice:
+            history_slice = history_slice[1:]
+            continue
+
+        if include_cluster_status and getattr(observation, "cluster_status_summary", ""):
+            include_cluster_status = False
+            continue
+
+        return {
+            "prompt_text": prompt_text,
+            "prompt_tokens": prompt_tokens,
+            "history_entries": 0,
+            "cluster_status_included": include_cluster_status,
+            "snapshot_chars": snapshot_chars,
+            "over_budget": True,
+        }
 
 
 def parse_commands(text: str) -> list[str]:
@@ -309,6 +383,7 @@ def rollout_once(
     tokenizer: AutoTokenizer,
     system_prompt: str,
     max_turns: int,
+    max_prompt_tokens: int,
 ) -> dict[str, list]:
     """
     Run one full K8s incident episode.
@@ -337,6 +412,7 @@ def rollout_once(
     conversation_history: list[dict] = []
 
     MAX_TOTAL_TOKENS = 4096  # cap to prevent OOM during backward pass
+    is_main_process = getattr(getattr(trainer, "accelerator", None), "is_main_process", True)
 
     for _turn in range(max_turns):
         if result.done:
@@ -346,24 +422,64 @@ def rollout_once(
         if len(completion_ids) >= MAX_TOTAL_TOKENS:
             break
 
-        # Build prompt with full history so agent has context
-        history_text = format_history(conversation_history)
-        obs_text = format_observation(observation)
+        prompt_payload = build_bounded_prompt(
+            tokenizer,
+            system_prompt,
+            observation,
+            conversation_history,
+            max_prompt_tokens=max_prompt_tokens,
+        )
+        prompt_text = prompt_payload["prompt_text"]
+        prompt_tokens = prompt_payload["prompt_tokens"]
+        history_entries = prompt_payload["history_entries"]
+        cluster_status_included = prompt_payload["cluster_status_included"]
+        snapshot_chars = prompt_payload["snapshot_chars"]
 
-        if history_text:
-            user_prompt = f"{history_text}\n\n---\n\nCURRENT OBSERVATION:\n{obs_text}"
-        else:
-            user_prompt = obs_text
+        if prompt_payload["over_budget"]:
+            logger.warning(
+                "Skipping generation because prompt exceeds budget even after trimming "
+                "(tokens=%s, budget=%s, history_entries=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                prompt_tokens,
+                max_prompt_tokens,
+                history_entries,
+                cluster_status_included,
+                snapshot_chars,
+            )
+            step_rewards.append(-0.25)
+            conversation_history.append({
+                "command": "(generation skipped)",
+                "output": "Prompt exceeded token budget.",
+                "reward": -0.25,
+                "feedback": "Cluster snapshot omitted but prompt still did not fit.",
+            })
+            break
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        prompt_text = apply_chat_template(tokenizer, messages)
+        if is_main_process:
+            logger.info(
+                "Prompt stats: tokens=%s history_entries=%s cluster_status_included=%s snapshot_chars=%s",
+                prompt_tokens,
+                history_entries,
+                cluster_status_included,
+                snapshot_chars,
+            )
 
         # Generate with vLLM via TRL (serialized — colocate mode isn't thread-safe)
-        with _vllm_lock:
-            rollout_outputs = generate_rollout_completions(trainer, [prompt_text])[0]
+        generation_started = time.perf_counter()
+        try:
+            with _vllm_lock:
+                rollout_outputs = generate_rollout_completions(trainer, [prompt_text])[0]
+        except Exception:
+            logger.exception(
+                "Generation failed (prompt_tokens=%s, history_entries=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                prompt_tokens,
+                history_entries,
+                cluster_status_included,
+                snapshot_chars,
+            )
+            raise
+        generation_latency = time.perf_counter() - generation_started
+        if is_main_process:
+            logger.info("Generation latency: %.2fs", generation_latency)
         prompt_ids.extend(rollout_outputs["prompt_ids"])
         completion_ids.extend(rollout_outputs["completion_ids"])
         logprobs.extend(rollout_outputs["logprobs"])
@@ -560,6 +676,7 @@ def main() -> None:
     logger.info(f"Episodes:       {args.dataset_size}")
     logger.info(f"Generations/G:  {args.num_generations}")
     logger.info(f"vLLM mode:      {args.vllm_mode}")
+    logger.info(f"Prompt budget:  {args.max_prompt_tokens} tokens")
 
     # ---- Tokenizer ----
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
@@ -590,6 +707,7 @@ def main() -> None:
         use_vllm=True,
         vllm_mode=args.vllm_mode,
         vllm_server_base_url=args.vllm_server_url if args.vllm_mode == "server" else None,
+        vllm_server_timeout=args.vllm_server_timeout,
         vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
         output_dir=str(output_dir),
         max_steps=args.max_steps,
@@ -679,6 +797,7 @@ def main() -> None:
                 tokenizer=tokenizer,
                 system_prompt=SYSTEM_PROMPT,
                 max_turns=args.max_turns,
+                max_prompt_tokens=args.max_prompt_tokens,
             )
 
         # Parallel episodes across env workers, in batches of num_workers.

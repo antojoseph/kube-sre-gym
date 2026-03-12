@@ -168,10 +168,8 @@ class KubeSreGymEnvironment(Environment):
 
         persona = self.curriculum.get_judge_persona()
 
-        # Initial observation: richer snapshot so agent can decide where to dig
-        pods_output = self.backend.execute("kubectl get pods --all-namespaces")
-        events_output = self.backend.execute("kubectl get events --all-namespaces")
-        cluster_summary = f"=== POD STATUS ===\n{pods_output}\n\n=== RECENT EVENTS ===\n{events_output}"
+        # Initial observation: worker-local snapshot with events scoped to the active incident.
+        cluster_summary = self._build_cluster_summary(include_events=True)
 
         return KubeSreGymObservation(
             command_output=(
@@ -189,6 +187,20 @@ class KubeSreGymEnvironment(Environment):
             done=False,
             reward=0.0,
         )
+
+    def _build_cluster_summary(self, include_events: bool) -> str:
+        sections = []
+        for namespace in self.backend.app_namespaces:
+            pods_output = self.backend.execute(f"kubectl get pods -n {namespace}")
+            if pods_output and pods_output != "No resources found.":
+                sections.append(f"=== {namespace.upper()} PODS ===\n{pods_output}")
+
+        if include_events and self.scenario and self.scenario.namespace:
+            events_output = self.backend.execute(f"kubectl get events -n {self.scenario.namespace}")
+            if events_output and events_output != "No resources found.":
+                sections.append(f"=== RECENT EVENTS ({self.scenario.namespace}) ===\n{events_output}")
+
+        return "\n\n".join(sections)
 
     def _wait_for_fault_visible(self):
         """Poll until at least one pod in the affected namespace shows unhealthy status."""
@@ -463,7 +475,7 @@ class KubeSreGymEnvironment(Environment):
         # Only auto-fetch cluster summary after fix attempts or on done
         # Otherwise the agent should run its own diagnostic commands
         if is_fix or done:
-            cluster_summary = self.backend.execute("kubectl get pods --all-namespaces")
+            cluster_summary = self._build_cluster_summary(include_events=False)
         else:
             cluster_summary = ""
 

@@ -54,7 +54,8 @@ tmux new-window -t sre-opt -n "agent-vllm" \
        --model ${MODEL_ID} \
        --tensor_parallel_size 1 \
        --port ${AGENT_PORT} \
-       --max_model_len 4096 \
+       --max_model_len 8192 \
+       --enforce_eager \
        --gpu_memory_utilization 0.9 \
        2>&1 | tee /tmp/agent_vllm.log; exec bash"
 
@@ -64,6 +65,17 @@ for attempt in $(seq 1 120); do
     [ "$attempt" -eq 120 ] && echo "  TIMEOUT" && exit 1
     sleep 5
 done
+
+> /tmp/agent_watchdog.log
+tmux new-window -t sre-opt -n "agent-watchdog" \
+    "while true; do \
+       code=\$(curl -s -o /dev/null -w '%{http_code}' http://localhost:${AGENT_PORT}/health/ 2>/dev/null || echo down); \
+       if [ \"\$code\" != \"200\" ]; then \
+         printf '%s agent server unhealthy (code=%s)\\n' \"\$(date -Is)\" \"\$code\" | tee -a /tmp/agent_watchdog.log; \
+         break; \
+       fi; \
+       sleep 15; \
+     done; exec bash"
 
 # ---- Step 2: Judge vLLM on GPU 6 ----
 echo "[2/4] Starting judge vLLM (GPU 6)..."
@@ -138,6 +150,8 @@ tmux new-window -t sre-opt -n "train" \
        --max-steps 100 \
        --vllm-mode server \
        --vllm-server-url http://localhost:${AGENT_PORT} \
+       --vllm-server-timeout 60 \
+       --max-prompt-tokens 3072 \
        --temperature 1.3 \
        --report-to wandb \
        2>&1 | tee /tmp/train.log; exec bash"

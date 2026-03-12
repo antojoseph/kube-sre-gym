@@ -94,7 +94,7 @@ class K8sBackend:
         if WORKER_ID > 0:
             self._ensure_worker_namespaces()
 
-        self.commands = CommandHandler(self.v1, self.apps_v1)
+        self.commands = CommandHandler(self.v1, self.apps_v1, app_namespaces=self.app_namespaces)
         self.injector = FailureInjector(self.v1, self.apps_v1, self.commands)
 
     def _ensure_worker_namespaces(self):

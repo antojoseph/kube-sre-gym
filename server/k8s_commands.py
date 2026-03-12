@@ -22,9 +22,15 @@ logger = logging.getLogger(__name__)
 class CommandHandler:
     """Executes kubectl-style commands against the K8s API."""
 
-    def __init__(self, v1: client.CoreV1Api, apps_v1: client.AppsV1Api):
+    def __init__(
+        self,
+        v1: client.CoreV1Api,
+        apps_v1: client.AppsV1Api,
+        app_namespaces: list[str] | None = None,
+    ):
         self.v1 = v1
         self.apps_v1 = apps_v1
+        self.app_namespaces = app_namespaces or []
 
     def dispatch(self, verb: str, parts: list[str], ns: str | None, raw_cmd: str = "") -> str:
         """Route a kubectl verb to its handler. Returns kubectl-style output."""
@@ -73,18 +79,33 @@ class CommandHandler:
             return f'error: the server doesn\'t have a resource type "{resource}"'
         return handler(ns)
 
+    def _list_worker_items(self, fetch_fn):
+        items = []
+        for namespace in self.app_namespaces:
+            try:
+                items.extend(fetch_fn(namespace).items)
+            except ApiException as e:
+                if e.status == 404:
+                    continue
+                raise
+        return items
+
     def _get_pods(self, ns: str | None) -> str:
-        if ns == "__all__" or not ns:
+        if ns == "__all__":
+            pod_items = self._list_worker_items(self.v1.list_namespaced_pod)
+        elif not ns:
             pods = self.v1.list_pod_for_all_namespaces()
+            pod_items = pods.items
         else:
             pods = self.v1.list_namespaced_pod(ns)
+            pod_items = pods.items
 
-        if not pods.items:
+        if not pod_items:
             return "No resources found."
 
         show_ns = (ns == "__all__" or not ns)
         rows = []
-        for p in pods.items:
+        for p in pod_items:
             total = len(p.spec.containers)
             ready_count = sum(1 for cs in (p.status.container_statuses or []) if cs.ready)
             status = _pod_status(p)
@@ -105,13 +126,15 @@ class CommandHandler:
 
     def _get_deployments(self, ns: str | None) -> str:
         if ns and ns != "__all__":
-            deploys = self.apps_v1.list_namespaced_deployment(ns)
+            deploy_items = self.apps_v1.list_namespaced_deployment(ns).items
+        elif ns == "__all__":
+            deploy_items = self._list_worker_items(self.apps_v1.list_namespaced_deployment)
         else:
-            deploys = self.apps_v1.list_deployment_for_all_namespaces()
+            deploy_items = self.apps_v1.list_deployment_for_all_namespaces().items
 
         show_ns = not ns or ns == "__all__"
         rows = []
-        for d in deploys.items:
+        for d in deploy_items:
             row = []
             if show_ns:
                 row.append(d.metadata.namespace or "")
@@ -128,16 +151,18 @@ class CommandHandler:
 
     def _get_events(self, ns: str | None) -> str:
         if ns and ns != "__all__":
-            events = self.v1.list_namespaced_event(ns)
+            event_items = self.v1.list_namespaced_event(ns).items
+        elif ns == "__all__":
+            event_items = self._list_worker_items(self.v1.list_namespaced_event)
         else:
-            events = self.v1.list_event_for_all_namespaces()
+            event_items = self.v1.list_event_for_all_namespaces().items
 
         # Sort by time; key is always str so we never mix None with datetime (avoids TypeError)
         def _key(e):
             t = e.last_timestamp or e.metadata.creation_timestamp
             return getattr(t, "isoformat", lambda: "")() if t else "z"
 
-        sorted_events = sorted(events.items, key=_key)[-20:]
+        sorted_events = sorted(event_items, key=_key)[-20:]
         rows = []
         for e in sorted_events:
             rows.append([
@@ -169,12 +194,14 @@ class CommandHandler:
 
     def _get_services(self, ns: str | None) -> str:
         if ns and ns != "__all__":
-            svcs = self.v1.list_namespaced_service(ns)
+            service_items = self.v1.list_namespaced_service(ns).items
+        elif ns == "__all__":
+            service_items = self._list_worker_items(self.v1.list_namespaced_service)
         else:
-            svcs = self.v1.list_service_for_all_namespaces()
+            service_items = self.v1.list_service_for_all_namespaces().items
 
         rows = []
-        for s in svcs.items:
+        for s in service_items:
             ports = ",".join(f"{p.port}/{p.protocol}" for p in (s.spec.ports or []))
             rows.append([
                 s.metadata.name,
@@ -203,13 +230,15 @@ class CommandHandler:
 
     def _get_endpoints(self, ns: str | None) -> str:
         if ns and ns != "__all__":
-            eps = self.v1.list_namespaced_endpoints(ns)
+            endpoint_items = self.v1.list_namespaced_endpoints(ns).items
+        elif ns == "__all__":
+            endpoint_items = self._list_worker_items(self.v1.list_namespaced_endpoints)
         else:
-            eps = self.v1.list_endpoints_for_all_namespaces()
+            endpoint_items = self.v1.list_endpoints_for_all_namespaces().items
 
         show_ns = not ns or ns == "__all__"
         rows = []
-        for ep in eps.items:
+        for ep in endpoint_items:
             addresses = []
             for subset in (ep.subsets or []):
                 for addr in (subset.addresses or []):
@@ -229,16 +258,18 @@ class CommandHandler:
     def _get_networkpolicies(self, ns: str | None) -> str:
         net_v1 = client.NetworkingV1Api()
         if ns and ns != "__all__":
-            policies = net_v1.list_namespaced_network_policy(ns)
+            policy_items = net_v1.list_namespaced_network_policy(ns).items
+        elif ns == "__all__":
+            policy_items = self._list_worker_items(net_v1.list_namespaced_network_policy)
         else:
-            policies = net_v1.list_network_policy_for_all_namespaces()
+            policy_items = net_v1.list_network_policy_for_all_namespaces().items
 
-        if not policies.items:
+        if not policy_items:
             return "No resources found."
 
         show_ns = not ns or ns == "__all__"
         rows = []
-        for p in policies.items:
+        for p in policy_items:
             selector = p.spec.pod_selector.match_labels or {} if p.spec.pod_selector else {}
             row = []
             if show_ns:
