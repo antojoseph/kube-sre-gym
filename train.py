@@ -769,13 +769,14 @@ def main() -> None:
             import wandb
             if wandb.run is not None:
                 wandb.log({
+                    "episode/number": episode_counter[0],
                     "episode/total_reward": total_r,
                     "episode/diagnosis_reward": diag_r,
                     "episode/fix_reward": fix_r,
                     "episode/mean_reward": mean_all,
                     "episode/mean_reward_10": mean_10,
                     "episode/resolved": 1.0 if total_r > 0 else 0.0,
-                }, step=episode_counter[0])
+                })
         except Exception:
             pass
 
@@ -860,6 +861,18 @@ def main() -> None:
     )
 
     # ---- Train ----
+    # Define custom wandb step metric for episode-level logging.
+    # TRL's trainer owns the global wandb step (increases every gradient step),
+    # so episode/* metrics must use their own step axis to avoid being rejected
+    # as "less than current step".
+    try:
+        import wandb
+        if wandb.run is not None:
+            wandb.define_metric("episode/number")
+            wandb.define_metric("episode/*", step_metric="episode/number")
+    except Exception:
+        pass
+
     logger.info("Starting GRPO training...")
     logger.info(f"Using {args.num_generations} rollouts per episode")
 
