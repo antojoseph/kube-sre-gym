@@ -129,9 +129,10 @@ HEALTHY_STATE = {
 INJECTED_TAINT_KEY = "sre-gym/fault"
 
 # ---- Timeouts ----
-# Aggressive for single-node k3s with fast SSD — pods come up in 1-2s.
-RESET_POLL_INTERVAL = 1     # seconds between health checks during reset
-RESET_MAX_POLLS = 10        # max iterations waiting for healthy pods (10s)
-INJECT_WAIT_DEFAULT = 3     # seconds to wait after fault injection
-INJECT_VISIBILITY_MAX_POLLS = 6   # max polls waiting for fault to become visible
-INJECT_VISIBILITY_INTERVAL = 1    # seconds between visibility checks
+# Balanced for 8 parallel workers on single-node k3s.
+# Too aggressive → resets timeout when k3s is busy scheduling 70+ pods.
+RESET_POLL_INTERVAL = 2     # seconds between health checks during reset
+RESET_MAX_POLLS = 20        # max iterations waiting for healthy pods (40s)
+INJECT_WAIT_DEFAULT = 4     # seconds to wait after fault injection
+INJECT_VISIBILITY_MAX_POLLS = 10  # max polls waiting for fault to become visible
+INJECT_VISIBILITY_INTERVAL = 2    # seconds between visibility checks

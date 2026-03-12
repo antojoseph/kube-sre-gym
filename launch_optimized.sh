@@ -2,10 +2,9 @@
 # launch_optimized.sh — Multi-GPU training with local judge
 #
 # GPU allocation:
-#   GPU 0:    Agent vLLM (trl vllm-serve, TP=1)
-#   GPUs 1-4: GRPO training (4-GPU DDP via torchrun)
-#   GPU 5:    Judge vLLM (Qwen3.5-9B, separate venv)
-#   GPUs 6-7: Available
+#   GPU 0:      Agent vLLM (trl vllm-serve, TP=1)
+#   GPUs 1-4,6-7: GRPO training (6-GPU DDP via torchrun)
+#   GPU 5:      Judge vLLM (Qwen3.5-9B, separate venv)
 #
 # Architecture:
 #   - rollout_func runs on rank 0 only, broadcasts to ranks 1-3
@@ -20,8 +19,8 @@ JUDGE_MODEL="Qwen/Qwen3.5-9B"
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
-TRAIN_GPUS="1,2,3,4"
-NUM_TRAIN_GPUS=4
+TRAIN_GPUS="1,2,3,4,6,7"
+NUM_TRAIN_GPUS=6
 
 echo "=========================================="
 echo "Multi-GPU GRPO Training"
