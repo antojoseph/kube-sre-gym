@@ -1,5 +1,29 @@
 # Design: External Judge + Adversarial Incident Mode
 
+## Current Implementation Status
+
+This design doc was written before implementation. Here's what was actually built:
+
+| Proposal | Status | Actual Implementation |
+|----------|--------|-----------------------|
+| External judge (`llm_client.py` anthropic backend) | Done | `server/llm_client.py` — supports OpenAI-compatible (vLLM local), HF Inference, and Anthropic backends |
+| AdversarialDesigner | Done | `server/adversarial_designer.py` — warmup scenarios (hardcoded reliable faults) + LLM-designed scenarios at higher difficulty |
+| AdversarialJudge (phase-aware scoring) | Done | `server/judge.py` — `AdversarialJudge` class with phase detection (triage/investigation/mitigation/fix/verification) |
+| `AdversarialScenarioSpec` model | Done (simplified) | `models.py` — fields: `name`, `steps` (list of `IncidentStep`), `diagnosis_steps`, `fix_steps`, `verify_steps`, `red_herrings` |
+| `GYM_MODE=adversarial` environment wiring | Done | `server/kube_sre_gym_environment.py` — mode switch in reset/step, curriculum auto-escalates at difficulty >= 0.6 |
+| Judge persona scaling | Done | `server/curriculum.py` — junior (< 0.4) / senior (0.4-0.7) / principal (> 0.7), persona passed to judge |
+
+**What's NOT implemented (diverged from design):**
+
+- `depends_on` field in `IncidentStep` — removed for simplicity; steps are injected in order
+- `narrative` field in `AdversarialScenarioSpec` — replaced by `alert_message` (reuses ScenarioSpec interface)
+- Hierarchical `expected_triage_phase` / `expected_investigation` / `expected_mitigation` / `expected_fix_sequence` / `expected_verification` — simplified to flat lists: `diagnosis_steps`, `fix_steps`, `verify_steps`
+- `expected_observation_hints` is present but not actively used by the judge
+
+**Key simplification**: The actual `AdversarialScenarioSpec` inherits the `ScenarioSpec` interface (same fields: `failure_type`, `namespace`, `deployment`, `root_cause`, etc.) so it works with the existing `LLMJudge.evaluate()` without special-casing.
+
+---
+
 ## Overview
 
 Two new modes that build on the existing architecture:

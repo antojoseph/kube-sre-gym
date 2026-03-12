@@ -1,22 +1,17 @@
 """
 GRPO Training Script — K8s SRE Agent
-Follows the standard OpenEnv + TRL pattern (same as wordle.py example).
 
-Everything runs on the H100:
-  - vLLM (colocate mode) handles agent inference during GRPO — no separate process
-  - OpenEnv server runs on port 8000 (talks to GKE + external judge)
-  - External judge (Claude via Anthropic API) scores actions — no GPU needed
+Multi-GPU architecture (7 of 8 GPUs):
+  GPUs 0-3: Training (4-GPU DDP via torchrun)
+  GPU 6:    Judge vLLM (Qwen3.5-9B, separate judge-venv, port 8002)
+  GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve --enforce_eager, port 8000)
 
-Setup (2 terminals on H100):
+  8 env workers on ports 8010-8017, each with WORKER_ID namespace isolation.
+  Rollout_func runs on rank 0 only (TRL server mode DDP).
 
-  # Install
-  pip install -e ".[train]"
-
-  # Terminal 1: OpenEnv server (adversarial mode with Claude judge)
-  GYM_MODE=adversarial LLM_BACKEND=anthropic ANTHROPIC_API_KEY=sk-ant-... uv run server
-
-  # Terminal 2: GRPO training (full 80GB for agent)
-  python train.py --vllm-mode colocate
+Launch:
+  bash deploy/setup.sh        # one-time: k3s, venvs, models, sample app
+  bash launch_optimized.sh 8  # starts everything in tmux 'sre-opt'
 """
 
 from __future__ import annotations
