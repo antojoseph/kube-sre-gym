@@ -2,30 +2,30 @@
 # launch_optimized.sh — Multi-GPU DDP training with local judge
 #
 # GPU allocation (all 8 GPUs active):
-#   GPUs 0-5: GRPO training (6-GPU DDP, contiguous)
-#   GPU 6:    Judge vLLM (Qwen3.5-9B, separate venv)
+#   GPUs 0-4: GRPO training (5-GPU DDP, contiguous, QLoRA 4-bit)
+#   GPUs 5-6: Judge vLLM (Nemotron-120B FP8, TP=2)
 #   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve)
 #
-# Training GPUs must be CONTIGUOUS (0-5) for clean NCCL.
-# vLLM server on GPU 7, judge on GPU 6 — out of the way.
+# Training GPUs must be CONTIGUOUS (0-4) for clean NCCL.
+# vLLM server on GPU 7, judge on GPUs 5-6 — out of the way.
 # NCCL watchdog disabled because rollouts take 10+ minutes
-# (ranks 1-5 idle during rank 0's rollout_func).
+# (ranks 1-4 idle during rank 0's rollout_func).
 
 set -euo pipefail
 
 NUM_WORKERS=${1:-16}
 MODEL_ID="Qwen/Qwen3-8B"
-JUDGE_MODEL="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
+JUDGE_MODEL="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
 JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-8192}
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
 
 echo "=========================================="
-echo "Multi-GPU DDP Training (6 GPUs)"
+echo "Multi-GPU DDP Training (5 GPUs, QLoRA)"
 echo "  Agent: ${MODEL_ID} (GPU 7, trl vllm-serve)"
-echo "  Train: GPUs 0-5 (6-GPU DDP)"
-echo "  Judge: ${JUDGE_MODEL} (GPU 6, local vLLM)"
+echo "  Train: GPUs 0-4 (5-GPU DDP, QLoRA 4-bit)"
+echo "  Judge: ${JUDGE_MODEL} (GPUs 5-6, TP=2)"
 echo "  Judge context: ${JUDGE_MAX_MODEL_LEN}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
 echo "=========================================="
@@ -78,15 +78,16 @@ tmux new-window -t sre-opt -n "agent-watchdog" \
        sleep 15; \
      done; exec bash"
 
-# ---- Step 2: Judge vLLM on GPU 6 ----
-echo "[2/4] Starting judge vLLM (GPU 6)..."
+# ---- Step 2: Judge vLLM on GPUs 5-6 (TP=2) ----
+echo "[2/4] Starting judge vLLM (GPUs 5-6, TP=2)..."
 echo "  Judge config: model=${JUDGE_MODEL} max_model_len=${JUDGE_MAX_MODEL_LEN}"
 > /tmp/judge_vllm.log
 tmux new-window -t sre-opt -n "judge-vllm" \
     "source ~/judge-venv/bin/activate && \
-     CUDA_VISIBLE_DEVICES=6 python -m vllm.entrypoints.openai.api_server \
+     CUDA_VISIBLE_DEVICES=5,6 python -m vllm.entrypoints.openai.api_server \
        --model ${JUDGE_MODEL} \
        --port ${JUDGE_PORT} \
+       --tensor-parallel-size 2 \
        --max-model-len ${JUDGE_MAX_MODEL_LEN} \
        --gpu-memory-utilization 0.9 \
        --kv-cache-dtype fp8 \
@@ -133,7 +134,7 @@ done
 echo "  ${ok}/${NUM_WORKERS} env workers UP"
 [ "$ok" -lt "$NUM_WORKERS" ] && echo "  WARNING: not all workers started"
 
-# ---- Step 4: Training (6-GPU DDP on GPUs 0-5) ----
+# ---- Step 4: Training (5-GPU DDP on GPUs 0-4, QLoRA) ----
 # Auto-detect wandb: use it if API key is set, otherwise fall back to none
 REPORT_TO="none"
 if [ -n "${WANDB_API_KEY:-}" ]; then
@@ -143,7 +144,7 @@ else
     echo "  W&B: disabled (no WANDB_API_KEY, using CSV reward log only)"
 fi
 
-echo "[4/4] Starting 6-GPU DDP training (GPUs 0-5)..."
+echo "[4/4] Starting 5-GPU DDP training (GPUs 0-4, QLoRA)..."
 > /tmp/train.log
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
@@ -153,15 +154,15 @@ tmux new-window -t sre-opt -n "train" \
      export TORCH_NCCL_ENABLE_MONITORING=0 && \
      export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200 && \
      export NCCL_P2P_DISABLE=0 && \
-     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 torchrun \
-       --nproc_per_node=6 \
+     CUDA_VISIBLE_DEVICES=0,1,2,3,4 torchrun \
+       --nproc_per_node=5 \
        --master_port=29500 \
        train.py \
        --model-id ${MODEL_ID} \
        --env-url http://localhost:${BASE_ENV_PORT} \
        --num-env-workers ${NUM_WORKERS} \
        --dataset-size 100 \
-       --num-generations 18 \
+       --num-generations 15 \
        --gradient-accumulation-steps 2 \
        --max-steps 100 \
        --vllm-mode server \
@@ -178,8 +179,8 @@ echo ""
 echo "=========================================="
 echo "All launched in tmux 'sre-opt'"
 echo ""
-echo "  GPUs 0-5: Training (6-GPU DDP)"
-echo "  GPU 6:    Judge (${JUDGE_MODEL})"
+echo "  GPUs 0-4: Training (5-GPU DDP, QLoRA)"
+echo "  GPUs 5-6: Judge (${JUDGE_MODEL}, TP=2)"
 echo "  GPU 7:    Agent (${MODEL_ID})"
 echo "  ${NUM_WORKERS} env workers (ports ${BASE_ENV_PORT}-$((BASE_ENV_PORT+NUM_WORKERS-1)))"
 echo ""

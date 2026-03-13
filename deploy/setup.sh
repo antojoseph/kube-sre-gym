@@ -134,8 +134,8 @@ python -c "
 from huggingface_hub import snapshot_download
 print('  Downloading Qwen/Qwen3-8B (agent)...')
 snapshot_download('Qwen/Qwen3-8B')
-print('  Downloading nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 (judge, ~67GB)...')
-snapshot_download('nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4')
+print('  Downloading nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8 (judge, ~120GB)...')
+snapshot_download('nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8')
 print('  Models cached')
 " 2>&1 | tail -5
 
@@ -158,7 +158,7 @@ echo "   export WANDB_API_KEY=your_key  # optional"
 echo "   bash launch_optimized.sh 16"
 echo ""
 echo " GPU allocation:"
-echo "   GPUs 0-5: Training (6-GPU DDP via torchrun)"
-echo "   GPU 6:    Judge (Qwen3.5-9B, local vLLM)"
+echo "   GPUs 0-4: Training (5-GPU DDP, QLoRA 4-bit)"
+echo "   GPUs 5-6: Judge (Nemotron-120B FP8, TP=2)"
 echo "   GPU 7:    Agent (Qwen3-8B, trl vllm-serve)"
 echo "============================================================"

@@ -2,8 +2,8 @@
 GRPO Training Script — K8s SRE Agent (QLoRA)
 
 Multi-GPU architecture (all 8 GPUs active):
-  GPUs 0-5: Training (6-GPU DDP, QLoRA 4-bit base model)
-  GPU 6:    Judge vLLM (Nemotron-120B NVFP4, separate judge-venv, port 8002)
+  GPUs 0-4: Training (5-GPU DDP, QLoRA 4-bit base model)
+  GPUs 5-6: Judge vLLM (Nemotron-120B FP8, TP=2, separate judge-venv, port 8002)
   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve --enforce_eager, port 8000)
 
   16 env workers on ports 8010-8025, each with WORKER_ID namespace isolation.
