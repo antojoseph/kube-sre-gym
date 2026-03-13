@@ -147,7 +147,7 @@ tmux new-window -t sre-opt -n "train" \
        --env-url http://localhost:${BASE_ENV_PORT} \
        --num-env-workers ${NUM_WORKERS} \
        --dataset-size 100 \
-       --num-generations 16 \
+       --num-generations 18 \
        --gradient-accumulation-steps 2 \
        --max-steps 100 \
        --vllm-mode server \
