@@ -30,7 +30,7 @@ from threading import Lock
 _vllm_lock = Lock()
 
 # Help PyTorch reuse fragmented GPU memory (critical for TRL+vLLM colocate on 80GB)
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 # Silence TRL experimental warning for rollout_func
 os.environ.setdefault("TRL_EXPERIMENTAL_SILENCE", "1")

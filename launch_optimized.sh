@@ -130,12 +130,22 @@ echo "  ${ok}/${NUM_WORKERS} env workers UP"
 [ "$ok" -lt "$NUM_WORKERS" ] && echo "  WARNING: not all workers started"
 
 # ---- Step 4: Training (6-GPU DDP on GPUs 0-5) ----
+# Auto-detect wandb: use it if API key is set, otherwise fall back to none
+REPORT_TO="none"
+if [ -n "${WANDB_API_KEY:-}" ]; then
+    REPORT_TO="wandb"
+    echo "  W&B: enabled (API key set)"
+else
+    echo "  W&B: disabled (no WANDB_API_KEY, using CSV reward log only)"
+fi
+
 echo "[4/4] Starting 6-GPU DDP training (GPUs 0-5)..."
 > /tmp/train.log
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
      export WANDB_API_KEY=${WANDB_API_KEY:-} && \
      export WANDB_PROJECT=kube-sre-gym && \
+     export WANDB_MODE=${WANDB_MODE:-} && \
      export TORCH_NCCL_ENABLE_MONITORING=0 && \
      export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200 && \
      export NCCL_P2P_DISABLE=0 && \
@@ -155,7 +165,7 @@ tmux new-window -t sre-opt -n "train" \
        --vllm-server-timeout 60 \
        --max-prompt-tokens 3072 \
        --temperature 1.3 \
-       --report-to wandb \
+       --report-to ${REPORT_TO} \
        2>&1 | tee /tmp/train.log; exec bash"
 
 echo ""
