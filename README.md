@@ -50,7 +50,7 @@ Each training episode:
 4. **Judge scores** — local Qwen3.5-9B evaluates each action on [-1.0, 1.0] with feedback
 5. **Resolution check** — polls pod health, then asks judge to verify the fix
 6. **Reward** — resolved episodes get +3 to +5 (efficiency-scaled), timeouts get -2.0
-7. **GRPO update** — 16 generations per prompt, best completions reinforce the policy
+7. **GRPO update** — 18 generations per prompt, best completions reinforce the policy
 
 ## Fault Types
 
@@ -81,19 +81,40 @@ The curriculum controller drives progressive difficulty:
 
 ## Quick Start
 
+Tested on: Ubuntu 22.04, 8x H100 80GB, 208 CPU cores, 1.8TB RAM.
+
 ```bash
 # 1. Clone
 git clone https://github.com/antojoseph/kube-sre-gym && cd kube-sre-gym
 
-# 2. Full setup (k3s, both venvs, models, sample app)
+# 2. Full setup (k3s, both venvs, models, sample app — idempotent, safe to re-run)
 bash deploy/setup.sh
 
-# 3. Launch everything (agent vLLM, judge vLLM, 16 env workers, 6-GPU DDP training)
-export WANDB_API_KEY=your_key
+# 3. Launch training (all 8 GPUs, 16 parallel env workers)
+export WANDB_API_KEY=your_key  # optional — omit for CSV-only reward logging
 bash launch_optimized.sh 16
 ```
 
-Everything runs in a tmux session called `sre-opt`. Monitor with `tmux attach -t sre-opt` or `tail -f /tmp/train.log`.
+Everything runs in a tmux session called `sre-opt`:
+- `tmux attach -t sre-opt` — see all windows (monitor, agent-vllm, judge-vllm, env-0..15, train)
+- `tail -f /tmp/train.log` — live training progress
+- `nvidia-smi` — verify all 8 GPUs active
+
+### What `deploy/setup.sh` does
+
+1. Installs k3s (single-node K8s) with max-pods=800
+2. Creates main venv (`.venv`): TRL 0.29.0 + vLLM 0.11.2
+3. Creates judge venv (`~/judge-venv`): vLLM 0.17+ + transformers 5.x
+4. Deploys sample app (payments, frontend, auth namespaces)
+5. Pre-downloads models (Qwen3-8B agent, Qwen3.5-9B judge)
+
+### What `launch_optimized.sh` does
+
+1. Starts agent vLLM on GPU 7 (port 8000, `--enforce_eager`)
+2. Starts judge vLLM on GPU 6 (port 8002, separate venv)
+3. Starts 16 env workers on ports 8010-8025 (each with WORKER_ID namespace isolation)
+4. Starts 6-GPU DDP training on GPUs 0-5 via torchrun
+5. Auto-detects WANDB_API_KEY — falls back to `--report-to none` if missing
 
 ## Training Configuration
 
@@ -104,7 +125,7 @@ Everything runs in a tmux session called `sre-opt`. Monitor with `tmux attach -t
 | Judge | Qwen/Qwen3.5-9B (local vLLM) | `enable_thinking=False` for clean JSON |
 | vLLM mode | server (`trl vllm-serve`) | `--enforce_eager` required |
 | Temperature | 1.3 | High for exploration during GRPO |
-| Num generations | 16 | Per-prompt completions for GRPO |
+| Num generations | 18 | Must be divisible by world size (18 % 6 = 0) |
 | Gradient accumulation | 2 | Effective batch = 6 * 2 = 12 |
 | Learning rate | 5e-6 | With linear warmup |
 | Training GPUs | 6 (DDP via torchrun) | GPUs 0-5 contiguous for NCCL |
@@ -131,13 +152,16 @@ An honest engineering log of problems hit during development:
 |---------|-----------|----------|
 | vLLM hangs after weight sync | CUDA graphs become stale when TRL updates model weights | `trl vllm-serve --enforce_eager` (disable CUDA graphs) |
 | Judge outputs garbled JSON | Qwen3.5 is a thinking model — wraps output in `<think>` tags | Pass `enable_thinking=False` via `extra_body.chat_template_kwargs` |
-| NCCL watchdog kills training | Rank 0 runs rollout_func for 10+ min while ranks 1-3 idle | `TORCH_NCCL_ENABLE_MONITORING=0` + 2hr heartbeat timeout |
-| Bulk pod deletion overwhelms k3s | 8 parallel workers deleting + recreating pods exceed scheduling capacity | Use `rollout restart` instead of delete-and-recreate |
+| NCCL watchdog kills training | Rank 0 runs rollout_func for 10+ min while ranks 1-5 idle | `TORCH_NCCL_ENABLE_MONITORING=0` + 2hr heartbeat timeout |
+| Bulk pod deletion overwhelms k3s | 16 parallel workers deleting + recreating pods exceed scheduling capacity | Use `rollout restart` instead of delete-and-recreate |
 | TRL requires vLLM 0.11.2, judge needs 0.17+ | Qwen3.5-9B tokenizer needs transformers 5.x / vLLM 0.17 | Dual venvs: `.venv` (TRL+vLLM 0.11.2) and `judge-venv` (vLLM 0.17) |
 | vLLM colocate mode not thread-safe | Multiple threads hit vLLM scheduler race condition | Switched to server mode; if using colocate, guard with `_vllm_lock` |
 | WebSocket not thread-safe | Concurrent episode threads corrupt shared WebSocket state | Batch episodes so each env worker gets exactly 1 thread at a time |
-| Training GPUs must be contiguous | NCCL requires GPUs 0-3 (not 0,2,5,7) for clean communication | Fixed GPU layout: 0-3 train, 6 judge, 7 agent |
+| Training GPUs must be contiguous | NCCL requires GPUs 0-5 (not 0,2,5,7) for clean communication | Fixed GPU layout: 0-5 train, 6 judge, 7 agent |
 | Kind clusters break on bare metal | cgroup nesting causes spurious OOMKills | Use k3s (lightweight, single-binary, bare-metal native) |
+| `num_generations` must divide world size | TRL requires `generation_batch_size % world_size == 0` | 18 generations for 6 GPUs (18 % 6 = 0) |
+| wandb crashes without API key | `--report-to wandb` fails if `WANDB_API_KEY` not set | Launch script auto-detects; falls back to `--report-to none` |
+| wandb step counter mismatch | TRL owns global step; episode metrics rejected as "less than current step" | Use `wandb.define_metric("episode/*", step_metric="episode/number")` |
 
 ## Training Results
 
@@ -186,6 +210,7 @@ kube-sre-gym/
 │   └── start.sh                # Simple single-GPU launcher
 ├── launch_optimized.sh         # Multi-GPU orchestrator (tmux session 'sre-opt')
 └── tests/
-    ├── test_prompt_budget.py   # Prompt token budget tests
-    └── test_worker_local_views.py  # Namespace isolation tests
+    ├── test_prompt_budget.py        # Prompt token budget tests
+    ├── test_worker_local_views.py   # Namespace isolation tests
+    └── test_judge_verify_fallback.py # Judge fail-closed + prompt trimming tests
 ```
