@@ -1,20 +1,19 @@
 #!/bin/bash
 # launch_optimized.sh — Multi-GPU DDP training with local judge
 #
-# GPU allocation:
-#   GPUs 0-3: GRPO training (4-GPU DDP, contiguous)
+# GPU allocation (all 8 GPUs active):
+#   GPUs 0-5: GRPO training (6-GPU DDP, contiguous)
 #   GPU 6:    Judge vLLM (Qwen3.5-9B, separate venv)
 #   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve)
-#   GPUs 4-5: Available
 #
-# Key insight: training GPUs must be CONTIGUOUS (0-3) for clean NCCL.
+# Training GPUs must be CONTIGUOUS (0-5) for clean NCCL.
 # vLLM server on GPU 7, judge on GPU 6 — out of the way.
 # NCCL watchdog disabled because rollouts take 10+ minutes
-# (ranks 1-3 idle during rank 0's rollout_func).
+# (ranks 1-5 idle during rank 0's rollout_func).
 
 set -euo pipefail
 
-NUM_WORKERS=${1:-8}
+NUM_WORKERS=${1:-16}
 MODEL_ID="Qwen/Qwen3-8B"
 JUDGE_MODEL="Qwen/Qwen3.5-9B"
 JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-262144}
@@ -23,9 +22,9 @@ JUDGE_PORT=8002
 BASE_ENV_PORT=8010
 
 echo "=========================================="
-echo "Multi-GPU DDP Training (4 GPUs)"
+echo "Multi-GPU DDP Training (6 GPUs)"
 echo "  Agent: ${MODEL_ID} (GPU 7, trl vllm-serve)"
-echo "  Train: GPUs 0-3 (4-GPU DDP)"
+echo "  Train: GPUs 0-5 (6-GPU DDP)"
 echo "  Judge: ${JUDGE_MODEL} (GPU 6, local vLLM)"
 echo "  Judge context: ${JUDGE_MAX_MODEL_LEN}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
@@ -130,8 +129,8 @@ done
 echo "  ${ok}/${NUM_WORKERS} env workers UP"
 [ "$ok" -lt "$NUM_WORKERS" ] && echo "  WARNING: not all workers started"
 
-# ---- Step 4: Training (4-GPU DDP on GPUs 0-3) ----
-echo "[4/4] Starting 4-GPU DDP training (GPUs 0-3)..."
+# ---- Step 4: Training (6-GPU DDP on GPUs 0-5) ----
+echo "[4/4] Starting 6-GPU DDP training (GPUs 0-5)..."
 > /tmp/train.log
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
@@ -140,8 +139,8 @@ tmux new-window -t sre-opt -n "train" \
      export TORCH_NCCL_ENABLE_MONITORING=0 && \
      export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200 && \
      export NCCL_P2P_DISABLE=0 && \
-     CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun \
-       --nproc_per_node=4 \
+     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 torchrun \
+       --nproc_per_node=6 \
        --master_port=29500 \
        train.py \
        --model-id ${MODEL_ID} \
@@ -149,7 +148,7 @@ tmux new-window -t sre-opt -n "train" \
        --num-env-workers ${NUM_WORKERS} \
        --dataset-size 100 \
        --num-generations 16 \
-       --gradient-accumulation-steps 4 \
+       --gradient-accumulation-steps 2 \
        --max-steps 100 \
        --vllm-mode server \
        --vllm-server-url http://localhost:${AGENT_PORT} \
@@ -163,7 +162,7 @@ echo ""
 echo "=========================================="
 echo "All launched in tmux 'sre-opt'"
 echo ""
-echo "  GPUs 0-3: Training (4-GPU DDP)"
+echo "  GPUs 0-5: Training (6-GPU DDP)"
 echo "  GPU 6:    Judge (${JUDGE_MODEL})"
 echo "  GPU 7:    Agent (${MODEL_ID})"
 echo "  ${NUM_WORKERS} env workers (ports ${BASE_ENV_PORT}-$((BASE_ENV_PORT+NUM_WORKERS-1)))"

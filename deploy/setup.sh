@@ -39,12 +39,12 @@ else
     echo "[1/8] k3s already installed: $(k3s --version 2>/dev/null | head -1)"
 fi
 
-# Configure k3s for high pod count (8 parallel workers need ~200 pods)
+# Configure k3s for high pod count (16 parallel workers need ~350 pods + rollout surge headroom)
 echo "[1b/8] Configuring k3s for high pod throughput..."
 sudo mkdir -p /etc/rancher/k3s
 cat <<'K3SCONF' | sudo tee /etc/rancher/k3s/config.yaml
 kubelet-arg:
-  - "--max-pods=400"
+  - "--max-pods=800"
 K3SCONF
 sudo systemctl restart k3s
 sleep 15

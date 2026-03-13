@@ -9,26 +9,26 @@ Multi-process RL system for training a K8s SRE agent via GRPO on 8x H100 GPUs.
                     │                  8x H100 Server                     │
                     │                                                     │
                     │  ┌──────────────┐    weight sync    ┌────────────┐ │
-                    │  │ GPUs 0-3     │ ──────────────── │ GPU 7      │ │
+                    │  │ GPUs 0-5     │ ──────────────── │ GPU 7      │ │
                     │  │ GRPO Trainer │  HTTP /update_    │ Agent vLLM │ │
-                    │  │ (4-GPU DDP)  │  named_param/    │ Qwen3-8B   │ │
+                    │  │ (6-GPU DDP)  │  named_param/    │ Qwen3-8B   │ │
                     │  │ torchrun     │                   │ :8000      │ │
                     │  └──────┬───────┘                   └─────┬──────┘ │
                     │         │ rollout_func                     │ generate│
                     │         │ (rank 0 only)                    │        │
                     │  ┌──────▼────────────────────────────────▼──────┐ │
-                    │  │        8 Env Workers (ports 8010-8017)        │ │
-                    │  │   FastAPI + WebSocket, WORKER_ID=0..7         │ │
+                    │  │       16 Env Workers (ports 8010-8025)        │ │
+                    │  │   FastAPI + WebSocket, WORKER_ID=0..15        │ │
                     │  │   reset() → inject() → step() → judge()      │ │
                     │  └──────┬──────────────────────────────┬────────┘ │
                     │         │ kubectl                       │ LLM eval │
                     │         ▼                               ▼         │
                     │  ┌──────────────┐              ┌────────────┐    │
                     │  │ k3s Cluster  │              │ GPU 6      │    │
-                    │  │ 8 namespace  │              │ Judge vLLM │    │
+                    │  │ 16 namespace │              │ Judge vLLM │    │
                     │  │ sets         │              │ Qwen3.5-9B │    │
                     │  │ (24 deploy-  │              │ :8002      │    │
-                    │  │  ments x 8)  │              └────────────┘    │
+                    │  │  ments x 16) │              └────────────┘    │
                     │  └──────────────┘                                 │
                     └─────────────────────────────────────────────────────┘
 ```
@@ -37,12 +37,11 @@ Multi-process RL system for training a K8s SRE agent via GRPO on 8x H100 GPUs.
 
 | GPU(s) | Process | Model | Port | Notes |
 |--------|---------|-------|------|-------|
-| 0-3 | GRPO Trainer (torchrun, 4-GPU DDP) | Qwen3-8B + LoRA | — | Must be contiguous for NCCL |
-| 4-5 | Available | — | — | Reserved for future use |
+| 0-5 | GRPO Trainer (torchrun, 6-GPU DDP) | Qwen3-8B + LoRA | — | Must be contiguous for NCCL |
 | 6 | Judge vLLM (separate `judge-venv`) | Qwen3.5-9B | 8002 | `enable_thinking=False` |
 | 7 | Agent vLLM (`trl vllm-serve`) | Qwen3-8B | 8000 | `--enforce_eager` required |
 
-**Why contiguous GPUs for training?** NCCL communication requires devices 0-3 (not arbitrary GPU IDs). Non-contiguous layouts cause NCCL init failures or degraded performance.
+**Why contiguous GPUs for training?** NCCL communication requires devices 0-5 (not arbitrary GPU IDs). Non-contiguous layouts cause NCCL init failures or degraded performance.
 
 **Why two venvs?** TRL 0.29.0 pins vLLM 0.11.2. Qwen3.5-9B's tokenizer requires transformers 5.x / vLLM 0.17+. Incompatible dependency trees force separate environments:
 - `.venv`: TRL 0.29.0 + vLLM 0.11.2 (training + agent + env workers)
@@ -50,19 +49,19 @@ Multi-process RL system for training a K8s SRE agent via GRPO on 8x H100 GPUs.
 
 ## Parallel Episode Architecture
 
-8 environment workers run independent episodes in parallel, isolated by namespace:
+16 environment workers run independent episodes in parallel, isolated by namespace:
 
 ```
-Worker 0 (WORKER_ID=0): payments, frontend, auth
-Worker 1 (WORKER_ID=1): payments-1, frontend-1, auth-1
-Worker 2 (WORKER_ID=2): payments-2, frontend-2, auth-2
+Worker 0  (WORKER_ID=0):  payments, frontend, auth
+Worker 1  (WORKER_ID=1):  payments-1, frontend-1, auth-1
+Worker 2  (WORKER_ID=2):  payments-2, frontend-2, auth-2
 ...
-Worker 7 (WORKER_ID=7): payments-7, frontend-7, auth-7
+Worker 15 (WORKER_ID=15): payments-15, frontend-15, auth-15
 ```
 
 Each worker has its own:
-- FastAPI server (ports 8010-8017)
-- Namespace set in k3s (3 namespaces × 8 workers = 24 namespace sets)
+- FastAPI server (ports 8010-8025)
+- Namespace set in k3s (3 namespaces × 16 workers = 48 namespace sets)
 - CurriculumController state
 - WebSocket connection to the trainer
 
@@ -81,9 +80,9 @@ TRL server mode separates training from inference:
 
 **Critical**: `--enforce_eager` is required on the agent vLLM server. Without it, vLLM compiles CUDA graphs for the initial weights. After weight sync, the graphs become stale and generation hangs indefinitely.
 
-**DDP coordination**: In TRL server mode with DDP, only rank 0 executes `rollout_func` (the episode collection loop). Ranks 1-3 idle during rollouts, then all ranks participate in the backward pass. TRL uses `broadcast_object_list` to distribute rollout results from rank 0 to all ranks.
+**DDP coordination**: In TRL server mode with DDP, only rank 0 executes `rollout_func` (the episode collection loop). Ranks 1-5 idle during rollouts, then all ranks participate in the backward pass. TRL uses `broadcast_object_list` to distribute rollout results from rank 0 to all ranks.
 
-This means ranks 1-3 can be idle for 10+ minutes during a rollout batch. The NCCL watchdog interprets this as a hang and kills the job. Fix: `TORCH_NCCL_ENABLE_MONITORING=0` + `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200`.
+This means ranks 1-5 can be idle for 10+ minutes during a rollout batch. The NCCL watchdog interprets this as a hang and kills the job. Fix: `TORCH_NCCL_ENABLE_MONITORING=0` + `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200`.
 
 ## Curriculum Pipeline
 
@@ -130,7 +129,7 @@ CurriculumController.record(fault_type, success, steps, reward)
    d. Episode terminates on resolution or max_steps
 4. Rewards collected: [+4.2, -2.0, +3.8, -2.0, ...] for the 16 completions
 5. GRPO computes per-token advantages from reward differences
-6. Backward pass on GPUs 0-3 (gradient accumulation × 4)
+6. Backward pass on GPUs 0-5 (gradient accumulation × 2)
 7. Weight sync to Agent vLLM (GPU 7)
 8. Repeat
 ```
@@ -139,7 +138,7 @@ CurriculumController.record(fault_type, success, steps, reward)
 
 | Decision | Why |
 |----------|-----|
-| k3s, not Kind | Kind uses cgroup nesting which causes spurious OOMKills on bare metal. k3s is a single binary, runs native, handles 400 pods. |
+| k3s, not Kind | Kind uses cgroup nesting which causes spurious OOMKills on bare metal. k3s is a single binary, runs native, handles 800 pods. |
 | Dual venvs | TRL 0.29 pins vLLM 0.11.2. Qwen3.5-9B needs vLLM 0.17+. No compatible single environment exists. |
 | Server mode, not colocate | vLLM colocate mode is not thread-safe — concurrent episodes hit scheduler KeyError. Server mode isolates inference on a dedicated GPU. |
 | `--enforce_eager` | CUDA graphs compiled at init become stale after weight sync. Eager mode avoids the hang at the cost of ~10% generation speed. |

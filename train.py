@@ -1,17 +1,17 @@
 """
 GRPO Training Script — K8s SRE Agent
 
-Multi-GPU architecture (7 of 8 GPUs):
-  GPUs 0-3: Training (4-GPU DDP via torchrun)
+Multi-GPU architecture (all 8 GPUs active):
+  GPUs 0-5: Training (6-GPU DDP via torchrun)
   GPU 6:    Judge vLLM (Qwen3.5-9B, separate judge-venv, port 8002)
   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve --enforce_eager, port 8000)
 
-  8 env workers on ports 8010-8017, each with WORKER_ID namespace isolation.
+  16 env workers on ports 8010-8025, each with WORKER_ID namespace isolation.
   Rollout_func runs on rank 0 only (TRL server mode DDP).
 
 Launch:
-  bash deploy/setup.sh        # one-time: k3s, venvs, models, sample app
-  bash launch_optimized.sh 8  # starts everything in tmux 'sre-opt'
+  bash deploy/setup.sh         # one-time: k3s, venvs, models, sample app
+  bash launch_optimized.sh 16  # starts everything in tmux 'sre-opt'
 """
 
 from __future__ import annotations

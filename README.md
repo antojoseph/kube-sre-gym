@@ -20,22 +20,22 @@ Built with [OpenEnv](https://github.com/meta-pytorch/OpenEnv) and [TRL](https://
 ## Architecture
 
 ```
-8x H100 Server                                k3s Cluster (single node)
+8x H100 Server (all GPUs active)              k3s Cluster (single node)
 ┌────────────────────────────────────┐        ┌─────────────────────────────┐
-│                                    │        │ payments-{0..7}/            │
-│  GPUs 0-3: Training                │        │   payment-gateway           │
-│    4-GPU DDP (torchrun)            │  kubectl│   payment-worker            │
+│                                    │        │ payments-{0..15}/           │
+│  GPUs 0-5: Training                │        │   payment-gateway           │
+│    6-GPU DDP (torchrun)            │  kubectl│   payment-worker            │
 │    GRPO + LoRA (Qwen3-8B)         │◄───────►│   payment-api               │
 │                                    │        │                             │
-│  GPU 6: Judge vLLM                 │        │ frontend-{0..7}/            │
+│  GPU 6: Judge vLLM                 │        │ frontend-{0..15}/           │
 │    Qwen3.5-9B (separate venv)      │        │   web-app, frontend-cache   │
 │    enable_thinking=False           │        │                             │
-│                                    │        │ auth-{0..7}/                │
+│                                    │        │ auth-{0..15}/               │
 │  GPU 7: Agent vLLM                 │        │   auth-service              │
 │    Qwen3-8B (trl vllm-serve)      │        └─────────────────────────────┘
-│    --enforce_eager                  │         8 namespace sets for parallel
-│                                    │         episodes (WORKER_ID=0..7)
-│  8 Env Workers (ports 8010-8017)   │
+│    --enforce_eager                  │         16 namespace sets for parallel
+│                                    │         episodes (WORKER_ID=0..15)
+│  16 Env Workers (ports 8010-8025)  │
 │    FastAPI + WebSocket per worker   │
 └────────────────────────────────────┘
 ```
@@ -88,9 +88,9 @@ git clone https://github.com/antojoseph/kube-sre-gym && cd kube-sre-gym
 # 2. Full setup (k3s, both venvs, models, sample app)
 bash deploy/setup.sh
 
-# 3. Launch everything (agent vLLM, judge vLLM, 8 env workers, 4-GPU DDP training)
+# 3. Launch everything (agent vLLM, judge vLLM, 16 env workers, 6-GPU DDP training)
 export WANDB_API_KEY=your_key
-bash launch_optimized.sh 8
+bash launch_optimized.sh 16
 ```
 
 Everything runs in a tmux session called `sre-opt`. Monitor with `tmux attach -t sre-opt` or `tail -f /tmp/train.log`.
@@ -105,9 +105,9 @@ Everything runs in a tmux session called `sre-opt`. Monitor with `tmux attach -t
 | vLLM mode | server (`trl vllm-serve`) | `--enforce_eager` required |
 | Temperature | 1.3 | High for exploration during GRPO |
 | Num generations | 16 | Per-prompt completions for GRPO |
-| Gradient accumulation | 4 | Effective batch = 16 * 4 = 64 |
+| Gradient accumulation | 2 | Effective batch = 6 * 2 = 12 |
 | Learning rate | 5e-6 | With linear warmup |
-| Training GPUs | 4 (DDP via torchrun) | GPUs 0-3 contiguous for NCCL |
+| Training GPUs | 6 (DDP via torchrun) | GPUs 0-5 contiguous for NCCL |
 | Dataset size | 100 prompts | Curriculum generates scenarios dynamically |
 | Max steps per episode | 15 | + difficulty scaling |
 
