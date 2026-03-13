@@ -104,6 +104,7 @@ pip install \
     datasets \
     wandb \
     matplotlib \
+    bitsandbytes \
     2>&1 | tail -5
 
 # Install the project itself (registers openenv environment)
@@ -111,15 +112,16 @@ pip install -e "$REPO_DIR" 2>&1 | tail -3
 
 echo "  Main venv: vllm=$(python -c 'import vllm; print(vllm.__version__)'), trl=$(python -c 'import trl; print(trl.__version__)')"
 
-# ---- 6. Create judge Python venv (vLLM 0.17+ for Qwen3.5) ----
-echo "[6/8] Setting up judge Python venv (vLLM 0.17+ for Qwen3.5-9B)..."
+# ---- 6. Create judge Python venv (vLLM for Nemotron 120B) ----
+echo "[6/8] Setting up judge Python venv (vLLM for Nemotron-120B-NVFP4)..."
 if [ ! -d "$JUDGE_VENV_DIR" ]; then
     python3 -m venv "$JUDGE_VENV_DIR"
 fi
 source "$JUDGE_VENV_DIR/bin/activate"
 
 pip install --upgrade pip
-pip install "vllm>=0.17" "transformers>=5" 2>&1 | tail -5
+pip install -U vllm --extra-index-url https://wheels.vllm.ai/097eb544e9a22810c9b7a59e586b61627b308362 2>&1 | tail -5
+pip install "transformers>=5" 2>&1 | tail -3
 
 echo "  Judge venv: vllm=$(python -c 'import vllm; print(vllm.__version__)')"
 
@@ -132,8 +134,8 @@ python -c "
 from huggingface_hub import snapshot_download
 print('  Downloading Qwen/Qwen3-8B (agent)...')
 snapshot_download('Qwen/Qwen3-8B')
-print('  Downloading Qwen/Qwen3.5-9B (judge)...')
-snapshot_download('Qwen/Qwen3.5-9B')
+print('  Downloading nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 (judge, ~67GB)...')
+snapshot_download('nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4')
 print('  Models cached')
 " 2>&1 | tail -5
 

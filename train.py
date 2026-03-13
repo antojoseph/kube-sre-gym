@@ -1,9 +1,9 @@
 """
-GRPO Training Script — K8s SRE Agent
+GRPO Training Script — K8s SRE Agent (QLoRA)
 
 Multi-GPU architecture (all 8 GPUs active):
-  GPUs 0-5: Training (6-GPU DDP via torchrun)
-  GPU 6:    Judge vLLM (Qwen3.5-9B, separate judge-venv, port 8002)
+  GPUs 0-5: Training (6-GPU DDP, QLoRA 4-bit base model)
+  GPU 6:    Judge vLLM (Nemotron-120B NVFP4, separate judge-venv, port 8002)
   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve --enforce_eager, port 8000)
 
   16 env workers on ports 8010-8025, each with WORKER_ID namespace isolation.
@@ -35,8 +35,9 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 # Silence TRL experimental warning for rollout_func
 os.environ.setdefault("TRL_EXPERIMENTAL_SILENCE", "1")
 
+import torch
 from datasets import Dataset
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, BitsAndBytesConfig
 
 from peft import LoraConfig
 from trl import GRPOConfig, GRPOTrainer
@@ -172,7 +173,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-env-workers", type=int, default=1, help="Parallel env workers (each on consecutive ports)")
     parser.add_argument("--dataset-size", type=int, default=50, help="Number of training episodes")
     parser.add_argument("--max-turns", type=int, default=25, help="Max commands per episode")
-    parser.add_argument("--max-new-tokens", type=int, default=512, help="Max tokens per agent response")
+    parser.add_argument("--max-new-tokens", type=int, default=256, help="Max tokens per agent response")
+    parser.add_argument("--use-qlora", action="store_true", help="Use QLoRA (4-bit NF4 base model) to reduce training GPU memory")
     parser.add_argument("--num-generations", type=int, default=8, help="G for GRPO (8+ recommended for stable advantage estimation)")
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
@@ -698,6 +700,19 @@ def main() -> None:
     default_output_dir = Path("outputs") / f"k8s-sre-grpo-{sanitize_name(args.model_id)}-{timestamp}"
     output_dir = Path(args.output_dir or default_output_dir)
 
+    # QLoRA: quantize base model to 4-bit NF4, LoRA adapters stay in BF16.
+    # Saves ~12 GB per training GPU (16 GB BF16 → 4 GB NF4).
+    qlora_kwargs = {}
+    if args.use_qlora:
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        )
+        qlora_kwargs["model_init_kwargs"] = {"quantization_config": bnb_config}
+        logger.info("QLoRA enabled: 4-bit NF4 base model")
+
     grpo_config = GRPOConfig(
         use_vllm=True,
         vllm_mode=args.vllm_mode,
@@ -731,6 +746,7 @@ def main() -> None:
         loss_type="dapo",  # asymmetric clipping + dynamic sampling
         mask_truncated_completions=True,  # exclude token-capped episodes from loss
         beta=0.01,  # lighter KL penalty — model needs to diverge from base
+        **qlora_kwargs,
     )
 
     # ---- Reward CSV logger ----
@@ -825,6 +841,11 @@ def main() -> None:
             diagnosis_rewards.append(episode["diagnosis_reward"])
             fix_rewards.append(episode["fix_reward"])
             _log_episode(episode["total_reward"], episode["diagnosis_reward"], episode["fix_reward"])
+
+        # Free cached GPU memory before backward pass to reduce OOM risk.
+        # Rollouts allocate temporary tensors that PyTorch caches but doesn't need.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         return {
             "prompt_ids": episode_prompt_ids,

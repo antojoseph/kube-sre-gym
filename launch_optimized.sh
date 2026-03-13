@@ -15,8 +15,8 @@ set -euo pipefail
 
 NUM_WORKERS=${1:-16}
 MODEL_ID="Qwen/Qwen3-8B"
-JUDGE_MODEL="Qwen/Qwen3.5-9B"
-JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-262144}
+JUDGE_MODEL="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
+JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-8192}
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
@@ -88,9 +88,13 @@ tmux new-window -t sre-opt -n "judge-vllm" \
        --model ${JUDGE_MODEL} \
        --port ${JUDGE_PORT} \
        --max-model-len ${JUDGE_MAX_MODEL_LEN} \
-       --gpu-memory-utilization 0.6 \
-       --dtype bfloat16 \
-       --enable-prefix-caching \
+       --gpu-memory-utilization 0.9 \
+       --kv-cache-dtype fp8 \
+       --attention-backend TRITON_ATTN \
+       --enable-chunked-prefill \
+       --trust-remote-code \
+       --swap-space 0 \
+       --dtype auto \
        2>&1 | tee /tmp/judge_vllm.log; exec bash"
 
 for attempt in $(seq 1 120); do
@@ -164,6 +168,8 @@ tmux new-window -t sre-opt -n "train" \
        --vllm-server-url http://localhost:${AGENT_PORT} \
        --vllm-server-timeout 60 \
        --max-prompt-tokens 3072 \
+       --max-new-tokens 256 \
+       --use-qlora \
        --temperature 1.3 \
        --report-to ${REPORT_TO} \
        2>&1 | tee /tmp/train.log; exec bash"
