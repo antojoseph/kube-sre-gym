@@ -23,13 +23,13 @@ Built with [OpenEnv](https://github.com/meta-pytorch/OpenEnv) and [TRL](https://
 8x H100 Server (all GPUs active)              k3s Cluster (single node)
 ┌────────────────────────────────────┐        ┌─────────────────────────────┐
 │                                    │        │ payments-{0..15}/           │
-│  GPUs 0-5: Training                │        │   payment-gateway           │
-│    6-GPU DDP (torchrun)            │  kubectl│   payment-worker            │
-│    GRPO + LoRA (Qwen3-8B)         │◄───────►│   payment-api               │
+│  GPUs 0-4: Training                │        │   payment-gateway           │
+│    5-GPU DDP (torchrun, QLoRA)     │  kubectl│   payment-worker            │
+│    GRPO + LoRA (Qwen3-8B 4-bit)   │◄───────►│   payment-api               │
 │                                    │        │                             │
-│  GPU 6: Judge vLLM                 │        │ frontend-{0..15}/           │
-│    Qwen3.5-9B (separate venv)      │        │   web-app, frontend-cache   │
-│    enable_thinking=False           │        │                             │
+│  GPUs 5-6: Judge vLLM (TP=2)      │        │ frontend-{0..15}/           │
+│    Nemotron-120B FP8               │        │   web-app, frontend-cache   │
+│    120B total, 12B active (MoE)    │        │                             │
 │                                    │        │ auth-{0..15}/               │
 │  GPU 7: Agent vLLM                 │        │   auth-service              │
 │    Qwen3-8B (trl vllm-serve)      │        └─────────────────────────────┘
@@ -47,7 +47,7 @@ Each training episode:
 1. **Reset** — cluster restored to healthy state via rollout restart (not bulk pod deletion)
 2. **Inject** — one fault injected into a random deployment (curriculum-selected)
 3. **Agent acts** — receives PagerDuty alert + pod status, outputs kubectl commands executed against the real cluster
-4. **Judge scores** — local Qwen3.5-9B evaluates each action on [-1.0, 1.0] with feedback
+4. **Judge scores** — local Nemotron-120B (FP8, TP=2) evaluates each action on [-1.0, 1.0] with feedback
 5. **Resolution check** — polls pod health, then asks judge to verify the fix
 6. **Reward** — resolved episodes get +3 to +5 (efficiency-scaled), timeouts get -2.0
 7. **GRPO update** — 18 generations per prompt, best completions reinforce the policy
@@ -106,14 +106,14 @@ Everything runs in a tmux session called `sre-opt`:
 2. Creates main venv (`.venv`): TRL 0.29.0 + vLLM 0.11.2
 3. Creates judge venv (`~/judge-venv`): vLLM 0.17+ + transformers 5.x
 4. Deploys sample app (payments, frontend, auth namespaces)
-5. Pre-downloads models (Qwen3-8B agent, Qwen3.5-9B judge)
+5. Pre-downloads models (Qwen3-8B agent, Nemotron-120B FP8 judge)
 
 ### What `launch_optimized.sh` does
 
 1. Starts agent vLLM on GPU 7 (port 8000, `--enforce_eager`)
-2. Starts judge vLLM on GPU 6 (port 8002, separate venv)
+2. Starts judge vLLM on GPUs 5-6 (Nemotron-120B FP8, TP=2, port 8002, separate venv)
 3. Starts 16 env workers on ports 8010-8025 (each with WORKER_ID namespace isolation)
-4. Starts 6-GPU DDP training on GPUs 0-5 via torchrun
+4. Starts 5-GPU DDP QLoRA training on GPUs 0-4 via torchrun
 5. Auto-detects WANDB_API_KEY — falls back to `--report-to none` if missing
 
 ## Training Configuration
@@ -122,13 +122,13 @@ Everything runs in a tmux session called `sre-opt`:
 |-----------|-------|-------|
 | Model | Qwen/Qwen3-8B | Agent policy model |
 | LoRA | r=64, alpha=128 | Parameter-efficient fine-tuning |
-| Judge | Qwen/Qwen3.5-9B (local vLLM) | `enable_thinking=False` for clean JSON |
+| Judge | Nemotron-120B FP8 (TP=2, GPUs 5-6) | 120B total, 12B active per token (MoE) |
 | vLLM mode | server (`trl vllm-serve`) | `--enforce_eager` required |
 | Temperature | 1.3 | High for exploration during GRPO |
-| Num generations | 18 | Must be divisible by world size (18 % 6 = 0) |
-| Gradient accumulation | 2 | Effective batch = 6 * 2 = 12 |
+| Num generations | 15 | Must be divisible by world size (15 % 5 = 0) |
+| Gradient accumulation | 2 | Effective batch = 5 * 2 = 10 |
 | Learning rate | 5e-6 | With linear warmup |
-| Training GPUs | 6 (DDP via torchrun) | GPUs 0-5 contiguous for NCCL |
+| Training GPUs | 5 (DDP via torchrun, QLoRA) | GPUs 0-4 contiguous for NCCL |
 | Dataset size | 100 prompts | Curriculum generates scenarios dynamically |
 | Max steps per episode | 15 | + difficulty scaling |
 
@@ -154,12 +154,12 @@ An honest engineering log of problems hit during development:
 | Judge outputs garbled JSON | Qwen3.5 is a thinking model — wraps output in `<think>` tags | Pass `enable_thinking=False` via `extra_body.chat_template_kwargs` |
 | NCCL watchdog kills training | Rank 0 runs rollout_func for 10+ min while ranks 1-5 idle | `TORCH_NCCL_ENABLE_MONITORING=0` + 2hr heartbeat timeout |
 | Bulk pod deletion overwhelms k3s | 16 parallel workers deleting + recreating pods exceed scheduling capacity | Use `rollout restart` instead of delete-and-recreate |
-| TRL requires vLLM 0.11.2, judge needs 0.17+ | Qwen3.5-9B tokenizer needs transformers 5.x / vLLM 0.17 | Dual venvs: `.venv` (TRL+vLLM 0.11.2) and `judge-venv` (vLLM 0.17) |
+| TRL requires vLLM 0.11.2, judge needs newer vLLM | Nemotron-120B needs specific vLLM wheel for MoE support | Dual venvs: `.venv` (TRL+vLLM 0.11.2) and `judge-venv` (Nemotron vLLM wheel) |
 | vLLM colocate mode not thread-safe | Multiple threads hit vLLM scheduler race condition | Switched to server mode; if using colocate, guard with `_vllm_lock` |
 | WebSocket not thread-safe | Concurrent episode threads corrupt shared WebSocket state | Batch episodes so each env worker gets exactly 1 thread at a time |
-| Training GPUs must be contiguous | NCCL requires GPUs 0-5 (not 0,2,5,7) for clean communication | Fixed GPU layout: 0-5 train, 6 judge, 7 agent |
+| Training GPUs must be contiguous | NCCL requires GPUs 0-4 (not 0,2,5,7) for clean communication | Fixed GPU layout: 0-4 train, 5-6 judge, 7 agent |
 | Kind clusters break on bare metal | cgroup nesting causes spurious OOMKills | Use k3s (lightweight, single-binary, bare-metal native) |
-| `num_generations` must divide world size | TRL requires `generation_batch_size % world_size == 0` | 18 generations for 6 GPUs (18 % 6 = 0) |
+| `num_generations` must divide world size | TRL requires `generation_batch_size % world_size == 0` | 15 generations for 5 GPUs (15 % 5 = 0) |
 | wandb crashes without API key | `--report-to wandb` fails if `WANDB_API_KEY` not set | Launch script auto-detects; falls back to `--report-to none` |
 | wandb step counter mismatch | TRL owns global step; episode metrics rejected as "less than current step" | Use `wandb.define_metric("episode/*", step_metric="episode/number")` |
 
@@ -175,10 +175,10 @@ Check `tail -f /tmp/train.log` on the server for live episode results.
 
 ## What's Next
 
+- [ ] **FSDP + full-precision LoRA** — replace DDP + QLoRA with FSDP (Fully Sharded Data Parallel) + standard BF16 LoRA. FSDP shards the 16 GB base model across training GPUs (~3.2 GB each), matching QLoRA's memory savings but with clean BF16 gradients instead of noisy 4-bit quantized gradients. Better training quality, same memory footprint. Requires validating TRL's GRPOTrainer + FSDP + vLLM server mode + rollout_func compatibility.
 - [ ] More real-world scenarios — network policies, cert expiration, PVC failures, DNS issues, init container crashes, HPA misconfiguration
 - [ ] SFT warmup — supervised fine-tuning on successful episode transcripts before GRPO
 - [ ] Eval harness — standardized scenario set with known solutions for benchmarking
-- [ ] Better judge — larger judge model or external API (Claude/GPT) for higher-quality scoring
 - [ ] Multi-cluster — test generalization across different K8s distributions
 
 ## Project Structure
