@@ -7,7 +7,7 @@ Multi-GPU architecture (all 8 GPUs active):
   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve --enforce_eager, port 8000)
 
   16 env workers on ports 8010-8025, each with WORKER_ID namespace isolation.
-  All-rank rollouts: every DDP rank runs episodes in parallel.
+  Rollout_func runs on rank 0 only (TRL server mode DDP).
 
 Launch:
   bash deploy/setup.sh         # one-time: k3s, venvs, models, sample app
@@ -15,9 +15,9 @@ Launch:
 """
 
 from __future__ import annotations
+import contextlib
 
 import argparse
-import contextlib
 import logging
 import os
 import time
@@ -26,7 +26,8 @@ from pathlib import Path
 from threading import Lock
 
 # Lock for vLLM generation — colocate mode is NOT thread-safe.
-# In server mode, HTTP calls are thread-safe so we use nullcontext (set in main()).
+# Multiple threads can run K8s operations in parallel, but generation
+# must be serialized to avoid vLLM scheduler KeyError race condition.
 _vllm_lock = Lock()
 
 # Help PyTorch reuse fragmented GPU memory (critical for TRL+vLLM colocate on 80GB)
@@ -36,7 +37,6 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRL_EXPERIMENTAL_SILENCE", "1")
 
 import torch
-import torch.distributed as dist
 from datasets import Dataset
 from transformers import AutoTokenizer
 
@@ -702,70 +702,6 @@ def plot_rewards(csv_path: Path, out_path: Path = None):
     logger.info(f"Reward plot saved to {save_path}")
 
 
-
-# ============================================================
-# All-rank rollout support
-# ============================================================
-
-def _assign_workers(all_envs: list, rank: int, world_size: int) -> list:
-    """Assign a contiguous chunk of env workers to this DDP rank."""
-    n = len(all_envs)
-    chunk = n // world_size
-    remainder = n % world_size
-    if rank < remainder:
-        start = rank * (chunk + 1)
-        count = chunk + 1
-    else:
-        start = remainder * (chunk + 1) + (rank - remainder) * chunk
-        count = chunk
-    return all_envs[start:start + count]
-
-
-def _patch_all_rank_generate(trainer, rank_aware_rollout_fn):
-    """Monkey-patch VLLMGeneration.generate() to run rollouts on all DDP ranks.
-
-    Replaces TRL's default rank-0-only pattern (gather -> rollout on rank 0 -> broadcast)
-    with an all-rank pattern (all_gather prompts -> each rank runs its shard -> all_gather results).
-    """
-    original_generate = trainer.vllm_generation.generate
-
-    def all_rank_generate(prompts=None, **kwargs):
-        if prompts is None:
-            prompts = kwargs.pop("prompts", [])
-
-        if not dist.is_initialized() or dist.get_world_size() <= 1:
-            return original_generate(prompts=prompts, **kwargs)
-
-        # Step 1: All-gather prompts from all ranks
-        gathered_prompts = [None] * dist.get_world_size()
-        dist.all_gather_object(gathered_prompts, list(prompts))
-        all_prompts = [p for rank_ps in gathered_prompts for p in rank_ps]
-
-        # Step 2: All ranks call rank-aware rollout (shards + all_gathers internally)
-        output = rank_aware_rollout_fn(all_prompts, trainer)
-
-        # Step 3: Each rank slices its portion
-        local_bs = len(prompts)
-        rank = trainer.accelerator.process_index
-        start = rank * local_bs
-        end = start + local_bs
-
-        sliced_extra = {}
-        for k, v in output.items():
-            if k not in ("prompt_ids", "completion_ids", "logprobs"):
-                sliced_extra[k] = v[start:end] if isinstance(v, list) else v
-
-        return (
-            output["prompt_ids"][start:end],
-            output["completion_ids"][start:end],
-            output["logprobs"][start:end],
-            None,
-            sliced_extra,
-        )
-
-    trainer.vllm_generation.generate = all_rank_generate
-    logger.info("Patched VLLMGeneration.generate() for all-rank rollouts")
-
 # ============================================================
 # Main
 # ============================================================
@@ -788,7 +724,7 @@ def main() -> None:
     global _vllm_lock
     if args.vllm_mode == "server":
         _vllm_lock = contextlib.nullcontext()
-        logger.info("vLLM lock disabled (server mode — HTTP is thread-safe)")
+        logger.info("vLLM lock disabled (server mode)")
     logger.info(f"Prompt budget:  {args.max_prompt_tokens} tokens")
 
     # ---- Tokenizer ----
@@ -797,25 +733,15 @@ def main() -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # ---- Connect to OpenEnv server(s) ----
-    # Each DDP rank gets a subset of env workers for all-rank rollouts.
+    # Multiple workers run on consecutive ports for parallel episodes.
     base_port = int(args.env_url.rsplit(":", 1)[-1])
     base_url = args.env_url.rsplit(":", 1)[0]
-    all_envs = []
+    envs = []
     for i in range(args.num_env_workers):
         url = f"{base_url}:{base_port + i}"
-        all_envs.append(KubeSreGymEnv(base_url=url))
-
-    _rank = dist.get_rank() if dist.is_initialized() else 0
-    _world = dist.get_world_size() if dist.is_initialized() else 1
-    envs = _assign_workers(all_envs, _rank, _world)
-    if envs:
-        first_idx = all_envs.index(envs[0])
-        last_idx = all_envs.index(envs[-1])
-        logger.info(f"  Rank {_rank}/{_world}: {len(envs)} env workers "
-                    f"(ports {base_port + first_idx}-{base_port + last_idx})")
-    else:
-        logger.warning(f"  Rank {_rank}/{_world}: no env workers assigned!")
-    env = envs[0] if envs else all_envs[0]
+        envs.append(KubeSreGymEnv(base_url=url))
+        logger.info(f"  Connected to env worker {i}: {url}")
+    env = envs[0]  # backwards compat for single-worker mode
 
     # ---- Dataset (each entry triggers one episode) ----
     dataset_prompt = "Diagnose and fix this Kubernetes incident."
@@ -904,67 +830,49 @@ def main() -> None:
         except Exception:
             pass
 
-    # ---- Rollout function (all-rank: each DDP rank runs its shard) ----
-    def rollout_func(all_prompts: list[str], trainer: GRPOTrainer) -> dict[str, list]:
+    # ---- Rollout function (called by GRPOTrainer each step) ----
+    def rollout_func(prompts: list[str], trainer: GRPOTrainer) -> dict[str, list]:
         num_workers = len(envs)
-        rf_rank = dist.get_rank() if dist.is_initialized() else 0
-        rf_world = dist.get_world_size() if dist.is_initialized() else 1
-
-        # Shard prompts: interleaved for load balance (variable episode lengths)
-        my_indices = list(range(rf_rank, len(all_prompts), rf_world))
 
         def _run_one(idx_prompt):
             idx, _prompt = idx_prompt
-            worker_env = envs[idx % num_workers] if num_workers > 0 else env
-            try:
-                return rollout_once(
-                    trainer=trainer,
-                    env=worker_env,
-                    tokenizer=tokenizer,
-                    system_prompt=SYSTEM_PROMPT,
-                    max_turns=args.max_turns,
-                    max_prompt_tokens=args.max_prompt_tokens,
-                )
-            except Exception as e:
-                logger.error(f"Rollout failed on rank {rf_rank}, index {idx}: {e}")
-                return {"prompt_ids": [], "completion_ids": [], "logprobs": [], "total_reward": -2.0}
+            worker_env = envs[idx % num_workers]
+            return rollout_once(
+                trainer=trainer,
+                env=worker_env,
+                tokenizer=tokenizer,
+                system_prompt=SYSTEM_PROMPT,
+                max_turns=args.max_turns,
+                max_prompt_tokens=args.max_prompt_tokens,
+            )
 
-        # Run my shard of episodes across my env workers
-        my_prompts = [(i, all_prompts[i]) for i in my_indices]
-        my_episodes = []
+        # Parallel episodes across env workers, in batches of num_workers.
+        # Each env can only handle one episode at a time (WebSocket not thread-safe),
+        # so we process num_workers episodes in parallel, then the next batch.
+        episodes = []
         if num_workers > 1:
             from concurrent.futures import ThreadPoolExecutor
-            for batch_start in range(0, len(my_prompts), num_workers):
-                batch = my_prompts[batch_start:batch_start + num_workers]
+            indexed = list(enumerate(prompts))
+            for batch_start in range(0, len(indexed), num_workers):
+                batch = indexed[batch_start:batch_start + num_workers]
                 with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                    my_episodes.extend(pool.map(_run_one, batch))
+                    episodes.extend(pool.map(_run_one, batch))
         else:
-            my_episodes = [_run_one(ip) for ip in my_prompts]
+            episodes = [_run_one((i, p)) for i, p in enumerate(prompts)]
 
-        # All-gather episode results across ranks
-        my_indexed = list(zip(my_indices, my_episodes))
-        if rf_world > 1:
-            gathered = [None] * rf_world
-            dist.all_gather_object(gathered, my_indexed)
-            all_indexed = sorted(
-                [item for rank_results in gathered for item in rank_results],
-                key=lambda x: x[0],
-            )
-        else:
-            all_indexed = my_indexed
-
-        # Reassemble in original prompt order
         episode_prompt_ids: list[list[int]] = []
         episode_completion_ids: list[list[int]] = []
         episode_logprobs: list[list[float]] = []
         total_rewards: list[float] = []
-        for _, episode in all_indexed:
+        for episode in episodes:
             episode_prompt_ids.append(episode["prompt_ids"])
             episode_completion_ids.append(episode["completion_ids"])
             episode_logprobs.append(episode["logprobs"])
             total_rewards.append(episode["total_reward"])
             _log_episode(episode["total_reward"])
 
+        # Free cached GPU memory before backward pass to reduce OOM risk.
+        # Rollouts allocate temporary tensors that PyTorch caches but doesn't need.
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -1009,11 +917,6 @@ def main() -> None:
         peft_config=peft_config,
         callbacks=callbacks,
     )
-
-    # Patch VLLMGeneration.generate() for all-rank rollouts (server mode only)
-    if args.vllm_mode == "server" and dist.is_initialized() and dist.get_world_size() > 1:
-        _patch_all_rank_generate(trainer, rollout_func)
-        logger.info(f"All-rank rollouts enabled: {dist.get_world_size()} ranks x {len(envs)} workers each")
 
     # ---- Train ----
     # Define custom wandb step metric for episode-level logging.
