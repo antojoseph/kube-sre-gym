@@ -477,7 +477,9 @@ def rollout_once(
         generation_latency = time.perf_counter() - generation_started
         if is_main_process:
             logger.info("Generation latency: %.2fs", generation_latency)
-        prompt_ids.extend(rollout_outputs["prompt_ids"])
+        if not prompt_ids:
+            # First turn only: keep as the initial prompt context
+            prompt_ids = list(rollout_outputs["prompt_ids"])
         completion_ids.extend(rollout_outputs["completion_ids"])
         logprobs.extend(rollout_outputs["logprobs"])
 
@@ -617,6 +619,24 @@ class MasteryEarlyStopCallback(TrainerCallback):
         else:
             self._consecutive_above = 0
 
+
+class TemperatureAnnealCallback(TrainerCallback):
+    """Lower temperature after initial exploration to stabilize policy."""
+
+    def __init__(self, end_temp: float = 0.9, anneal_step: int = 20):
+        self.end_temp = end_temp
+        self.anneal_step = anneal_step
+        self._applied = False
+
+    def on_step_begin(self, args: TrainingArguments, state: TrainerState,
+                      control: TrainerControl, **kwargs):
+        if not self._applied and state.global_step >= self.anneal_step:
+            old_temp = args.temperature
+            args.temperature = self.end_temp
+            logger.info(
+                f"Temperature annealed: {old_temp} -> {self.end_temp} at step {state.global_step}"
+            )
+            self._applied = True
 
 # ============================================================
 # Reward visualization
@@ -876,6 +896,9 @@ def main() -> None:
         ))
         logger.info(f"Early stopping: {args.early_stop_threshold:.0%} resolution over "
                      f"{args.early_stop_window} episodes")
+
+    callbacks.append(TemperatureAnnealCallback(end_temp=0.9, anneal_step=20))
+    logger.info("Temperature anneal: 1.3 -> 0.9 at step 20")
 
     trainer = GRPOTrainer(
         model=args.model_id,
