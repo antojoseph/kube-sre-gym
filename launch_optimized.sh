@@ -165,7 +165,7 @@ tmux new-window -t sre-opt -n "train" \
        --dataset-size 100 \
        --num-generations 15 \
        --gradient-accumulation-steps 2 \
-       --max-steps 100 \
+       --max-steps 200 \
        --vllm-mode server \
        --vllm-server-url http://localhost:${AGENT_PORT} \
        --vllm-server-timeout 60 \

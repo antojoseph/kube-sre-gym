@@ -40,6 +40,7 @@ from datasets import Dataset
 from transformers import AutoTokenizer, BitsAndBytesConfig
 
 from peft import LoraConfig
+from transformers import TrainerCallback, TrainerControl, TrainerState, TrainingArguments
 from trl import GRPOConfig, GRPOTrainer
 from trl.experimental.openenv import generate_rollout_completions
 
@@ -179,7 +180,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
     parser.add_argument("--num-epochs", type=int, default=1)
-    parser.add_argument("--max-steps", type=int, default=-1, help="Max GRPO training steps (-1 = auto)")
+    parser.add_argument("--max-steps", type=int, default=200, help="Max GRPO training steps (early stopping may terminate sooner)")
+    parser.add_argument("--early-stop-threshold", type=float, default=0.75, help="Resolution rate to trigger early stopping (0.0 to disable)")
+    parser.add_argument("--early-stop-window", type=int, default=50, help="Episode window for early stopping check")
     parser.add_argument("--save-steps", type=int, default=10)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--push-to-hub", action="store_true", help="Push model to HF Hub after training")
@@ -571,6 +574,52 @@ def reward_total(completions: list[str], **kwargs) -> list[float]:
 
 
 # ============================================================
+# Early stopping callback
+# ============================================================
+
+class MasteryEarlyStopCallback(TrainerCallback):
+    """Stop training when the agent has mastered the curriculum.
+
+    Checks after each training step whether the resolution rate over the
+    last `window` episodes exceeds `threshold`. If so for `patience`
+    consecutive checks, training stops.
+
+    Also prevents premature stopping by requiring a minimum number of
+    episodes before the check activates.
+    """
+
+    def __init__(self, all_rewards: list, threshold: float = 0.75,
+                 window: int = 50, patience: int = 3, min_episodes: int = 100):
+        self.all_rewards = all_rewards
+        self.threshold = threshold
+        self.window = window
+        self.patience = patience
+        self.min_episodes = min_episodes
+        self._consecutive_above = 0
+
+    def on_step_end(self, args: TrainingArguments, state: TrainerState,
+                    control: TrainerControl, **kwargs):
+        n = len(self.all_rewards)
+        if n < max(self.window, self.min_episodes):
+            return
+
+        recent = self.all_rewards[-self.window:]
+        resolution_rate = sum(1 for r in recent if r > 0) / len(recent)
+
+        if resolution_rate >= self.threshold:
+            self._consecutive_above += 1
+            if self._consecutive_above >= self.patience:
+                logger.info(
+                    f"Early stop: resolution rate {resolution_rate:.0%} >= "
+                    f"{self.threshold:.0%} for {self.patience} consecutive steps "
+                    f"({n} episodes). Agent has mastered the curriculum."
+                )
+                control.should_training_stop = True
+        else:
+            self._consecutive_above = 0
+
+
+# ============================================================
 # Reward visualization
 # ============================================================
 
@@ -833,6 +882,16 @@ def main() -> None:
     )
 
     # ---- Trainer ----
+    callbacks = []
+    if args.early_stop_threshold > 0:
+        callbacks.append(MasteryEarlyStopCallback(
+            all_rewards=all_rewards,
+            threshold=args.early_stop_threshold,
+            window=args.early_stop_window,
+        ))
+        logger.info(f"Early stopping: {args.early_stop_threshold:.0%} resolution over "
+                     f"{args.early_stop_window} episodes")
+
     trainer = GRPOTrainer(
         model=args.model_id,
         processing_class=tokenizer,
@@ -841,6 +900,7 @@ def main() -> None:
         args=grpo_config,
         rollout_func=rollout_func,
         peft_config=peft_config,
+        callbacks=callbacks,
     )
 
     # ---- Train ----
