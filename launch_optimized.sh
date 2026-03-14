@@ -2,7 +2,7 @@
 # launch_optimized.sh — Multi-GPU DDP training with local judge
 #
 # GPU allocation (all 8 GPUs active):
-#   GPUs 0-4: GRPO training (5-GPU DDP, contiguous, QLoRA 4-bit)
+#   GPUs 0-4: GRPO training (5-GPU DDP, contiguous, BF16 LoRA)
 #   GPUs 5-6: Judge vLLM (Nemotron-120B FP8, TP=2)
 #   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve)
 #
@@ -22,9 +22,9 @@ JUDGE_PORT=8002
 BASE_ENV_PORT=8010
 
 echo "=========================================="
-echo "Multi-GPU DDP Training (5 GPUs, QLoRA)"
+echo "Multi-GPU DDP Training (5 GPUs, BF16 LoRA)"
 echo "  Agent: ${MODEL_ID} (GPU 7, trl vllm-serve)"
-echo "  Train: GPUs 0-4 (5-GPU DDP, QLoRA 4-bit)"
+echo "  Train: GPUs 0-4 (5-GPU DDP, BF16 LoRA)"
 echo "  Judge: ${JUDGE_MODEL} (GPUs 5-6, TP=2)"
 echo "  Judge context: ${JUDGE_MAX_MODEL_LEN}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
@@ -145,7 +145,7 @@ else
     echo "  W&B: disabled (no WANDB_API_KEY, using CSV reward log only)"
 fi
 
-echo "[4/4] Starting 5-GPU DDP training (GPUs 0-4, QLoRA)..."
+echo "[4/4] Starting 5-GPU DDP training (GPUs 0-4, BF16 LoRA)..."
 > /tmp/train.log
 tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
@@ -169,9 +169,8 @@ tmux new-window -t sre-opt -n "train" \
        --vllm-mode server \
        --vllm-server-url http://localhost:${AGENT_PORT} \
        --vllm-server-timeout 60 \
-       --max-prompt-tokens 3072 \
+       --max-prompt-tokens 2048 \
        --max-new-tokens 256 \
-       --use-qlora \
        --temperature 1.3 \
        --report-to ${REPORT_TO} \
        2>&1 | tee /tmp/train.log; exec bash"
@@ -180,7 +179,7 @@ echo ""
 echo "=========================================="
 echo "All launched in tmux 'sre-opt'"
 echo ""
-echo "  GPUs 0-4: Training (5-GPU DDP, QLoRA)"
+echo "  GPUs 0-4: Training (5-GPU DDP, BF16 LoRA)"
 echo "  GPUs 5-6: Judge (${JUDGE_MODEL}, TP=2)"
 echo "  GPU 7:    Agent (${MODEL_ID})"
 echo "  ${NUM_WORKERS} env workers (ports ${BASE_ENV_PORT}-$((BASE_ENV_PORT+NUM_WORKERS-1)))"

@@ -1,8 +1,8 @@
 """
-GRPO Training Script — K8s SRE Agent (QLoRA)
+GRPO Training Script — K8s SRE Agent
 
 Multi-GPU architecture (all 8 GPUs active):
-  GPUs 0-4: Training (5-GPU DDP, QLoRA 4-bit base model)
+  GPUs 0-4: Training (5-GPU DDP, BF16 LoRA)
   GPUs 5-6: Judge vLLM (Nemotron-120B FP8, TP=2, separate judge-venv, port 8002)
   GPU 7:    Agent vLLM (Qwen3-8B, trl vllm-serve --enforce_eager, port 8000)
 
@@ -37,7 +37,7 @@ os.environ.setdefault("TRL_EXPERIMENTAL_SILENCE", "1")
 
 import torch
 from datasets import Dataset
-from transformers import AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoTokenizer
 
 from peft import LoraConfig
 from transformers import TrainerCallback, TrainerControl, TrainerState, TrainingArguments
@@ -175,7 +175,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-size", type=int, default=50, help="Number of training episodes")
     parser.add_argument("--max-turns", type=int, default=25, help="Max commands per episode")
     parser.add_argument("--max-new-tokens", type=int, default=256, help="Max tokens per agent response")
-    parser.add_argument("--use-qlora", action="store_true", help="Use QLoRA (4-bit NF4 base model) to reduce training GPU memory")
     parser.add_argument("--num-generations", type=int, default=8, help="G for GRPO (8+ recommended for stable advantage estimation)")
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
@@ -726,19 +725,6 @@ def main() -> None:
     default_output_dir = Path("outputs") / f"k8s-sre-grpo-{sanitize_name(args.model_id)}-{timestamp}"
     output_dir = Path(args.output_dir or default_output_dir)
 
-    # QLoRA: quantize base model to 4-bit NF4, LoRA adapters stay in BF16.
-    # Saves ~12 GB per training GPU (16 GB BF16 → 4 GB NF4).
-    qlora_kwargs = {}
-    if args.use_qlora:
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            bnb_4bit_use_double_quant=True,
-        )
-        qlora_kwargs["model_init_kwargs"] = {"quantization_config": bnb_config}
-        logger.info("QLoRA enabled: 4-bit NF4 base model")
-
     grpo_config = GRPOConfig(
         use_vllm=True,
         vllm_mode=args.vllm_mode,
@@ -772,7 +758,6 @@ def main() -> None:
         loss_type="dapo",  # asymmetric clipping + dynamic sampling
         mask_truncated_completions=True,  # exclude token-capped episodes from loss
         beta=0.01,  # lighter KL penalty — model needs to diverge from base
-        **qlora_kwargs,
     )
 
     # ---- Reward CSV logger ----
