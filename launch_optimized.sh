@@ -151,7 +151,7 @@ tmux new-window -t sre-opt -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
      export WANDB_API_KEY=${WANDB_API_KEY:-} && \
      export WANDB_PROJECT=kube-sre-gym && \
-     export WANDB_MODE=${WANDB_MODE:-} && \
+     ${WANDB_MODE:+export WANDB_MODE=${WANDB_MODE} &&} \
      export TORCH_NCCL_ENABLE_MONITORING=0 && \
      export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200 && \
      export NCCL_P2P_DISABLE=0 && \
