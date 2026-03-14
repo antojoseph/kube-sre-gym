@@ -401,8 +401,6 @@ def rollout_once(
     completion_ids: list[int] = []
     logprobs: list[float] = []
     step_rewards: list[float] = []
-    diagnosis_rewards: list[float] = []
-    fix_rewards: list[float] = []
 
     # Conversation history — agent needs this to avoid repeating commands
     # and to build on previous investigation results
@@ -516,11 +514,6 @@ def rollout_once(
                     "feedback": hint,
                 })
 
-                if cmd.startswith("diagnose:"):
-                    diagnosis_rewards.append(reward)
-                elif cmd.startswith("fix:"):
-                    fix_rewards.append(reward)
-
                 if result.done:
                     break
             except Exception as e:
@@ -536,8 +529,6 @@ def rollout_once(
 
     # Aggregate rewards
     total_reward = sum(step_rewards) if step_rewards else -1.0
-    diagnosis_score = diagnosis_rewards[-1] if diagnosis_rewards else 0.0
-    fix_score = fix_rewards[-1] if fix_rewards else 0.0
 
     # Fallback: if episode didn't complete (rollout ran out of turns before
     # env timeout fired), force a negative reward. Without this, ABANDONED
@@ -553,8 +544,6 @@ def rollout_once(
         initial_obs = getattr(observation, "command_output", "") or ""
         agent_transcript = {
             "total_reward": total_reward,
-            "diagnosis_reward": diagnosis_score,
-            "fix_reward": fix_score,
             "num_steps": len(conversation_history),
             "resolved": result.done and total_reward > 0,
             "conversation": conversation_history,
@@ -569,8 +558,6 @@ def rollout_once(
         "completion_ids": completion_ids,
         "logprobs": logprobs,
         "total_reward": total_reward,
-        "diagnosis_reward": diagnosis_score,
-        "fix_reward": fix_score,
     }
 
 
@@ -580,16 +567,6 @@ def rollout_once(
 
 def reward_total(completions: list[str], **kwargs) -> list[float]:
     rewards = kwargs.get("total_reward") if kwargs else None
-    return [float(r) for r in rewards] if rewards else [0.0 for _ in completions]
-
-
-def reward_diagnosis(completions: list[str], **kwargs) -> list[float]:
-    rewards = kwargs.get("diagnosis_reward") if kwargs else None
-    return [float(r) for r in rewards] if rewards else [0.0 for _ in completions]
-
-
-def reward_fix(completions: list[str], **kwargs) -> list[float]:
-    rewards = kwargs.get("fix_reward") if kwargs else None
     return [float(r) for r in rewards] if rewards else [0.0 for _ in completions]
 
 
@@ -758,15 +735,14 @@ def main() -> None:
 
     with open(reward_log_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["episode", "total_reward", "diagnosis_reward", "fix_reward", "timestamp"])
+        writer.writerow(["episode", "total_reward", "timestamp"])
 
-    def _log_episode(total_r: float, diag_r: float, fix_r: float):
+    def _log_episode(total_r: float):
         episode_counter[0] += 1
         all_rewards.append(total_r)
         with open(reward_log_path, "a", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow([episode_counter[0], total_r, diag_r, fix_r,
-                             datetime.now().isoformat()])
+            writer.writerow([episode_counter[0], total_r, datetime.now().isoformat()])
 
         n = len(all_rewards)
         mean_all = sum(all_rewards) / n
@@ -775,8 +751,7 @@ def main() -> None:
         best = max(all_rewards)
 
         logger.info(
-            f"Episode {episode_counter[0]}: reward={total_r:.2f} "
-            f"(diag={diag_r:.2f}, fix={fix_r:.2f}) | "
+            f"Episode {episode_counter[0]}: reward={total_r:.2f} | "
             f"mean={mean_all:.2f}, mean(10)={mean_10:.2f}, best={best:.2f}"
         )
 
@@ -787,8 +762,6 @@ def main() -> None:
                 wandb.log({
                     "episode/number": episode_counter[0],
                     "episode/total_reward": total_r,
-                    "episode/diagnosis_reward": diag_r,
-                    "episode/fix_reward": fix_r,
                     "episode/mean_reward": mean_all,
                     "episode/mean_reward_10": mean_10,
                     "episode/resolved": 1.0 if total_r > 0 else 0.0,
@@ -830,17 +803,12 @@ def main() -> None:
         episode_completion_ids: list[list[int]] = []
         episode_logprobs: list[list[float]] = []
         total_rewards: list[float] = []
-        diagnosis_rewards: list[float] = []
-        fix_rewards: list[float] = []
-
         for episode in episodes:
             episode_prompt_ids.append(episode["prompt_ids"])
             episode_completion_ids.append(episode["completion_ids"])
             episode_logprobs.append(episode["logprobs"])
             total_rewards.append(episode["total_reward"])
-            diagnosis_rewards.append(episode["diagnosis_reward"])
-            fix_rewards.append(episode["fix_reward"])
-            _log_episode(episode["total_reward"], episode["diagnosis_reward"], episode["fix_reward"])
+            _log_episode(episode["total_reward"])
 
         # Free cached GPU memory before backward pass to reduce OOM risk.
         # Rollouts allocate temporary tensors that PyTorch caches but doesn't need.
@@ -852,8 +820,6 @@ def main() -> None:
             "completion_ids": episode_completion_ids,
             "logprobs": episode_logprobs,
             "total_reward": total_rewards,
-            "diagnosis_reward": diagnosis_rewards,
-            "fix_reward": fix_rewards,
         }
 
     # ---- LoRA config ----
@@ -870,11 +836,7 @@ def main() -> None:
     trainer = GRPOTrainer(
         model=args.model_id,
         processing_class=tokenizer,
-        reward_funcs=[
-            reward_total,
-            reward_diagnosis,
-            reward_fix,
-        ],
+        reward_funcs=[reward_total],
         train_dataset=dataset,
         args=grpo_config,
         rollout_func=rollout_func,
