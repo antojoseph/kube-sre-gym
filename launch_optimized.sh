@@ -96,6 +96,7 @@ tmux new-window -t sre-opt -n "judge-vllm" \
        --trust-remote-code \
        --swap-space 0 \
        --dtype auto \
+       --enforce-eager \
        2>&1 | tee /tmp/judge_vllm.log; exec bash"
 
 for attempt in $(seq 1 120); do

@@ -84,8 +84,12 @@ class LLMClient:
 
     @staticmethod
     def _parse_json(raw: str) -> dict:
-        """Extract and parse JSON from LLM response, handling markdown fences."""
+        """Extract and parse JSON from LLM response, handling markdown fences and thinking tags."""
         raw = raw.strip()
+        # Strip <think>...</think> blocks (thinking models like Nemotron/Qwen3.5)
+        think_match = re.search(r'</think>\s*(.*)', raw, re.DOTALL)
+        if think_match:
+            raw = think_match.group(1).strip()
         # Strip ```json ... ``` or ``` ... ``` wrappers
         fence_match = re.search(r'```(?:json)?\s*\n?(.*?)```', raw, re.DOTALL)
         if fence_match:
