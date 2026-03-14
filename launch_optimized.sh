@@ -120,7 +120,7 @@ for i in $(seq 0 $((NUM_WORKERS - 1))); do
          export LLM_MODEL=${JUDGE_MODEL} && \
          export LLM_BASE_URL=http://localhost:${JUDGE_PORT}/v1 && \
          export LLM_API_KEY=local && \
-         python -m uvicorn server.app:app --host 0.0.0.0 --port ${PORT} \
+         python -m uvicorn server.app:app --host 0.0.0.0 --port ${PORT} --log-level info \
          2>&1 | tee /tmp/openenv_${i}.log; exec bash"
 done
 sleep 20
