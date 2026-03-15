@@ -13,71 +13,71 @@ tags:
 
 # Kube SRE Gym
 
-An RL environment for training LLMs to diagnose and fix Kubernetes incidents. The agent receives a PagerDuty-style alert, runs kubectl commands against a real k3s cluster, and learns via GRPO (Group Relative Policy Optimization) which diagnostic and fix commands resolve which failure types.
+An RL environment for training LLMs to diagnose and fix Kubernetes incidents. The agent receives a broken cluster, runs kubectl commands against a real k3s cluster, and learns via GRPO which diagnostic and fix commands resolve which failure types.
 
-Built with [OpenEnv](https://github.com/meta-pytorch/OpenEnv) and [TRL](https://github.com/huggingface/trl).
+Built with [TRL](https://github.com/huggingface/trl) (GRPOTrainer) and [OpenEnv](https://github.com/meta-pytorch/OpenEnv).
 
 ## Architecture
 
+Two launch modes are available. **FSDP colocate** is the current recommended setup.
+
+### FSDP2 Colocate (current: `launch_fsdp.sh`)
+
 ```
-8x H100 Server (all GPUs active)              k3s Cluster (single node)
-┌────────────────────────────────────┐        ┌─────────────────────────────┐
-│                                    │        │ payments-{0..15}/           │
-│  GPUs 0-4: Training                │        │   payment-gateway           │
-│    5-GPU DDP (torchrun, QLoRA)     │  kubectl│   payment-worker            │
-│    GRPO + LoRA (Qwen3-8B 4-bit)   │◄───────►│   payment-api               │
-│                                    │        │                             │
-│  GPUs 5-6: Judge vLLM (TP=2)      │        │ frontend-{0..15}/           │
-│    Nemotron-120B FP8               │        │   web-app, frontend-cache   │
-│    120B total, 12B active (MoE)    │        │                             │
-│                                    │        │ auth-{0..15}/               │
-│  GPU 7: Agent vLLM                 │        │   auth-service              │
-│    Qwen3-8B (trl vllm-serve)      │        └─────────────────────────────┘
-│    --enforce_eager                  │         16 namespace sets for parallel
-│                                    │         episodes (WORKER_ID=0..15)
-│  16 Env Workers (ports 8010-8025)  │
-│    FastAPI + WebSocket per worker   │
-└────────────────────────────────────┘
+8x H100 Server                               k3s Cluster (single node)
++------------------------------------+        +-----------------------------+
+|                                    |        | payments-{0..15}/           |
+|  GPUs 0-5: Training + Generation   |        |   payment-gateway           |
+|    FSDP2 (model sharded ~2.7 GB/GPU)| kubectl|   payment-worker            |
+|    vLLM colocated on each GPU      |<------>|   payment-api               |
+|    All 6 ranks generate in parallel|        |                             |
+|                                    |        | frontend-{0..15}/           |
+|  GPUs 6-7: Judge vLLM (TP=2)      |        |   web-app, frontend-cache   |
+|    Nemotron-120B FP8               |        |                             |
+|    120B total, 12B active (MoE)    |        | auth-{0..15}/               |
+|                                    |        |   auth-service              |
+|  16 Env Workers (ports 8010-8025)  |        +-----------------------------+
+|    FastAPI + WebSocket per worker   |         16 namespace sets for parallel
++------------------------------------+         episodes (WORKER_ID=0..15)
 ```
+
+### DDP Server Mode (legacy: `launch_optimized.sh`)
+
+```
+GPUs 0-4: Training (5-GPU DDP, full model copy per GPU)
+GPU 7:    Agent vLLM server (separate process, NCCL weight sync)
+GPUs 5-6: Judge vLLM (Nemotron-120B FP8, TP=2)
+```
+
+See "Evolution of the Training Architecture" below for why we moved from DDP to FSDP.
 
 ## How It Works
 
 Each training episode:
 
-1. **Reset** — cluster restored to healthy state via rollout restart (not bulk pod deletion)
-2. **Inject** — one fault injected into a random deployment (curriculum-selected)
-3. **Agent acts** — receives PagerDuty alert + pod status, outputs kubectl commands executed against the real cluster
-4. **Judge scores** — local Nemotron-120B (FP8, TP=2) evaluates each action on [-1.0, 1.0] with feedback
-5. **Resolution check** — polls pod health, then asks judge to verify the fix
-6. **Reward** — resolved episodes get +3 to +5 (efficiency-scaled), timeouts get -2.0
-7. **GRPO update** — 18 generations per prompt, best completions reinforce the policy
+1. **Reset** -- cluster restored to healthy state via rollout restart
+2. **Inject** -- 1-3 faults injected into random deployments across namespaces
+3. **Agent acts** -- receives cluster status, outputs kubectl commands (up to 25 turns)
+4. **Judge scores** -- local Nemotron-120B evaluates each action with feedback
+5. **Resolution check** -- polls pod health across all namespaces
+6. **Reward** -- resolved episodes get +3 to +5, timeouts get -2.0
+7. **GRPO update** -- 24 generations per prompt, advantages computed across the group
 
 ## Fault Types
 
-| Type | Tier | Difficulty Gate | Symptoms | Fix |
-|------|------|----------------|----------|-----|
-| `oom_kill` | 1 | 0.00 | OOMKilled (exit 137) | `kubectl set resources --limits=memory=256Mi` |
-| `crashloop` | 1 | 0.00 | CrashLoopBackOff | `kubectl rollout restart` |
-| `image_pull` | 1 | 0.00 | ImagePullBackOff | `kubectl set image <correct-image>` |
-| `scale_zero` | 2 | 0.25 | 0 pods running | `kubectl scale --replicas=N` |
-| `bad_config` | 2 | 0.25 | CrashLoop from bad env var | `kubectl set env` with correct value |
-| `readiness_probe` | 2 | 0.35 | Running but 0/1 Ready, no endpoints | Remove or fix readiness probe |
-| `pending_resources` | 2 | 0.35 | Pods stuck Pending (Insufficient cpu) | `kubectl set resources` to sane values |
-| `liveness_kill` | 2 | 0.45 | Looks like CrashLoop but logs show clean startup | Remove or fix liveness probe |
-| `resource_quota` | 3 | 0.55 | New pods blocked from scheduling | `kubectl delete resourcequota` |
-| `stuck_rollout` | 3 | 0.55 | Old pods serving, new pod in ImagePullBackOff | Fix image or `kubectl rollout undo` |
-| `node_taint` | 3 | 0.65 | Pods stuck Pending, taint mismatch | `kubectl taint nodes --remove` |
-
-## Curriculum System
-
-The curriculum controller drives progressive difficulty:
-
-- **Staggered unlock** — at most 2 new fault types per difficulty gate, preventing GRPO reward dilution from too many novel scenarios at once
-- **Mastery tracking** — 70% success rate over last 10 episodes = graduated; graduated faults appear less frequently
-- **Difficulty tiers** — warmup (0.0) → beginner (0.25) → intermediate (0.4) → advanced (0.6) → expert (0.8)
-- **Judge persona scaling** — junior (lenient, gives hints) → senior (standard) → principal (strict, penalizes inefficiency)
-- **Weak-spot targeting** — curriculum preferentially selects fault types the agent struggles with
-- **Adversarial mode** — at difficulty >= 0.6 with 2+ graduated faults, LLM-designed multi-fault scenarios unlock
+| Type | Symptoms | Fix |
+|------|----------|-----|
+| `oom_kill` | OOMKilled (exit 137) | `kubectl set resources --limits=memory=256Mi` |
+| `crashloop` | CrashLoopBackOff | `kubectl rollout restart` |
+| `image_pull` | ImagePullBackOff | `kubectl set image <correct-image>` |
+| `scale_zero` | 0 pods running | `kubectl scale --replicas=N` |
+| `bad_config` | CrashLoop from bad env var | `kubectl set env` with correct value |
+| `readiness_probe` | Running but 0/1 Ready | Remove or fix readiness probe |
+| `pending_resources` | Pods stuck Pending | `kubectl set resources` to sane values |
+| `liveness_kill` | CrashLoop but logs clean | Remove or fix liveness probe |
+| `resource_quota` | New pods blocked | `kubectl delete resourcequota` |
+| `stuck_rollout` | Old pods serving, new pod failing | `kubectl rollout undo` |
+| `node_taint` | Pods Pending, taint mismatch | `kubectl taint nodes --remove` |
 
 ## Quick Start
 
@@ -87,160 +87,141 @@ Tested on: Ubuntu 22.04, 8x H100 80GB, 208 CPU cores, 1.8TB RAM.
 # 1. Clone
 git clone https://github.com/antojoseph/kube-sre-gym && cd kube-sre-gym
 
-# 2. Full setup (k3s, both venvs, models, sample app — idempotent, safe to re-run)
+# 2. Full setup (k3s, venvs, models, sample app)
 bash deploy/setup.sh
 
-# 3. Launch training (all 8 GPUs, 16 parallel env workers)
-export WANDB_API_KEY=your_key  # optional — omit for CSV-only reward logging
-bash launch_optimized.sh 16
+# 3. Launch FSDP colocate training (recommended)
+export WANDB_API_KEY=your_key  # optional
+bash launch_fsdp.sh 16
+
+# Or legacy DDP server mode:
+# bash launch_optimized.sh 16
 ```
 
-Everything runs in a tmux session called `sre-opt`:
-- `tmux attach -t sre-opt` — see all windows (monitor, agent-vllm, judge-vllm, env-0..15, train)
-- `tail -f /tmp/train.log` — live training progress
-- `nvidia-smi` — verify all 8 GPUs active
-
-### What `deploy/setup.sh` does
-
-1. Installs k3s (single-node K8s) with max-pods=800
-2. Creates main venv (`.venv`): TRL 0.29.0 + vLLM 0.11.2
-3. Creates judge venv (`~/judge-venv`): vLLM 0.17+ + transformers 5.x
-4. Deploys sample app (payments, frontend, auth namespaces)
-5. Pre-downloads models (Qwen3-8B agent, Nemotron-120B FP8 judge)
-
-### What `launch_optimized.sh` does
-
-1. Starts agent vLLM on GPU 7 (port 8000, `--enforce_eager`)
-2. Starts judge vLLM on GPUs 5-6 (Nemotron-120B FP8, TP=2, port 8002, separate venv)
-3. Starts 16 env workers on ports 8010-8025 (each with WORKER_ID namespace isolation)
-4. Starts 5-GPU DDP QLoRA training on GPUs 0-4 via torchrun
-5. Auto-detects WANDB_API_KEY — falls back to `--report-to none` if missing
+Monitor: `tmux attach -t sre-opt` or `tail -f /tmp/train.log`
 
 ## Training Configuration
 
+### FSDP Colocate (current)
+
 | Parameter | Value | Notes |
 |-----------|-------|-------|
-| Model | Qwen/Qwen3-8B | Agent policy model |
-| LoRA | r=64, alpha=128 | Parameter-efficient fine-tuning |
-| Judge | Nemotron-120B FP8 (TP=2, GPUs 5-6) | 120B total, 12B active per token (MoE) |
-| vLLM mode | server (`trl vllm-serve`) | `--enforce_eager` required |
-| Temperature | 1.3 | High for exploration during GRPO |
-| Num generations | 15 | Must be divisible by world size (15 % 5 = 0) |
-| Gradient accumulation | 2 | Effective batch = 5 * 2 = 10 |
-| Learning rate | 5e-6 | With linear warmup |
-| Training GPUs | 5 (DDP via torchrun, QLoRA) | GPUs 0-4 contiguous for NCCL |
-| Dataset size | 100 prompts | Curriculum generates scenarios dynamically |
-| Max steps per episode | 15 | + difficulty scaling |
+| Distribution | FSDP2 (6 GPUs) | Model sharded ~2.7 GB/GPU |
+| vLLM mode | colocate | All ranks generate in parallel |
+| Model | Qwen/Qwen3-8B | Warmstarted from DDP checkpoint-160 |
+| LoRA | r=64, alpha=128 | On q_proj, k_proj, v_proj, o_proj |
+| Num generations | 24 | 24/6 ranks/2 accum = 2.0 (even) |
+| Gradient accumulation | 2 | Effective batch = 6 * 2 = 12 |
+| Temperature | 1.3 -> 0.9 | Annealed at step 20 via callback |
+| Loss type | DAPO | Asymmetric clipping for exploration |
+| mask_truncated | False | All episodes contribute to GRPO loss |
+| vLLM GPU memory | 0.35 | Leaves ~50 GB for FSDP training |
+| Judge | Nemotron-120B FP8 (TP=2, GPUs 6-7) | Separate venv |
 
-## Reward Structure
+### DDP Server Mode (legacy)
 
-| Signal | Range | Source |
-|--------|-------|--------|
-| Per-step judge score | -1.0 to +1.0 | Judge LLM evaluates SRE workflow quality |
-| Repeat penalty | -0.3 (2nd), -0.5 + blocked (3rd) | Environment |
-| Resolution bonus | +1.0 to +5.0 | Efficiency-scaled: fewer steps = higher bonus |
-| Timeout penalty | Net -2.0 | Environment wipes accumulated rewards at max_steps |
-| Unresolved fallback | -2.0 | Training script, if episode ends without done=True |
+| Parameter | Value | Notes |
+|-----------|-------|-------|
+| Distribution | DDP (5 GPUs) | Full model copy per GPU (~16 GB each) |
+| vLLM mode | server | Separate vLLM on GPU 7, rank-0 only rollouts |
+| Num generations | 20 | 20/5 ranks/2 accum = 2.0 (even) |
 
-Resolved episodes score +3 to +5, failed episodes score -2.0. This 5-7 point gap gives GRPO clear signal.
+## Training Results (DDP run, 1600+ episodes)
 
-## Roadblocks and Solutions
+| Metric | Value |
+|--------|-------|
+| Episodes completed | 1,620 |
+| Mean reward | 1.12 |
+| Best reward | 7.14 |
+| Success rate | ~53% |
+| Win rate (last 150 episodes) | 56% |
 
-An honest engineering log of problems hit during development:
+## Evolution of the Training Architecture
 
-| Problem | Root Cause | Solution |
-|---------|-----------|----------|
-| vLLM hangs after weight sync | CUDA graphs become stale when TRL updates model weights | `trl vllm-serve --enforce_eager` (disable CUDA graphs) |
-| Judge outputs garbled JSON | Qwen3.5 is a thinking model — wraps output in `<think>` tags | Pass `enable_thinking=False` via `extra_body.chat_template_kwargs` |
-| NCCL watchdog kills training | Rank 0 runs rollout_func for 10+ min while ranks 1-5 idle | `TORCH_NCCL_ENABLE_MONITORING=0` + 2hr heartbeat timeout |
-| Bulk pod deletion overwhelms k3s | 16 parallel workers deleting + recreating pods exceed scheduling capacity | Use `rollout restart` instead of delete-and-recreate |
-| TRL requires vLLM 0.11.2, judge needs newer vLLM | Nemotron-120B needs specific vLLM wheel for MoE support | Dual venvs: `.venv` (TRL+vLLM 0.11.2) and `judge-venv` (Nemotron vLLM wheel) |
-| vLLM colocate mode not thread-safe | Multiple threads hit vLLM scheduler race condition | Switched to server mode; if using colocate, guard with `_vllm_lock` |
-| WebSocket not thread-safe | Concurrent episode threads corrupt shared WebSocket state | Batch episodes so each env worker gets exactly 1 thread at a time |
-| Training GPUs must be contiguous | NCCL requires GPUs 0-4 (not 0,2,5,7) for clean communication | Fixed GPU layout: 0-4 train, 5-6 judge, 7 agent |
-| Kind clusters break on bare metal | cgroup nesting causes spurious OOMKills | Use k3s (lightweight, single-binary, bare-metal native) |
-| `num_generations` must divide world size | TRL requires `generation_batch_size % world_size == 0` | 15 generations for 5 GPUs (15 % 5 = 0) |
-| wandb crashes without API key | `--report-to wandb` fails if `WANDB_API_KEY` not set | Launch script auto-detects; falls back to `--report-to none` |
-| wandb step counter mismatch | TRL owns global step; episode metrics rejected as "less than current step" | Use `wandb.define_metric("episode/*", step_metric="episode/number")` |
+We went through several iterations to get to the current setup. This is the engineering log.
 
-## Training Results
+### Phase 1: DDP + Server Mode (working, but slow)
 
-Training is in progress. Early results from tier-1 faults:
+5-GPU DDP with separate vLLM server on GPU 7. Worked but had two problems:
+- **GPUs 1-4 idle during rollouts** (~75% of wall time) -- only rank 0 runs rollout_func
+- **OOM at step 31** -- accumulated prompt_ids across multi-turn episodes created 48K+ token sequences (14 GB logits tensor)
 
-- OOM and image_pull resolved in 1-2 steps once learned
-- Crashloop harder to discover (requires `rollout restart` rather than `set` command)
-- Resolution rate improves as curriculum graduates mastered faults
+**OOM fix:** Only keep first turn's prompt_ids, cap completion_ids at 4096. Reduced peak sequence from 48K to ~6K tokens.
 
-Check `tail -f /tmp/train.log` on the server for live episode results.
+### Phase 2: All-Rank Rollouts Attempt (failed)
 
-## What's Next
+Tried to distribute rollouts across all 5 DDP ranks via monkey-patching VLLMGeneration.generate(). Hit three issues:
+1. `vllm_client` only exists on rank 0 (TRL server mode limitation)
+2. Creating VLLMClient on all ranks disrupted NCCL weight-sync process group
+3. NCCL collective deadlock during trainer init
 
-- [ ] **FSDP + full-precision LoRA** — replace DDP + QLoRA with FSDP (Fully Sharded Data Parallel) + standard BF16 LoRA. FSDP shards the 16 GB base model across training GPUs (~3.2 GB each), matching QLoRA's memory savings but with clean BF16 gradients instead of noisy 4-bit quantized gradients. Better training quality, same memory footprint. Requires validating TRL's GRPOTrainer + FSDP + vLLM server mode + rollout_func compatibility.
-- [ ] More real-world scenarios — network policies, cert expiration, PVC failures, DNS issues, init container crashes, HPA misconfiguration
-- [ ] SFT warmup — supervised fine-tuning on successful episode transcripts before GRPO
-- [ ] Eval harness — standardized scenario set with known solutions for benchmarking
-- [ ] Multi-cluster — test generalization across different K8s distributions
+**Root cause:** TRL's server-mode VLLMGeneration is deeply coupled to a rank-0-only NCCL communication pattern for weight sync. Cannot be safely monkey-patched.
+
+### Phase 3: FSDP + Server Mode Attempt (failed)
+
+Tried using TRL's built-in `--accelerate_config fsdp2` with server mode. Hit NCCL timeout:
+```
+The client socket has timed out after 300000ms trying to connect to (127.0.0.1, 51216)
+```
+
+**Root cause:** VLLMClient's NCCL weight-sync channel (port 51216) is incompatible with FSDP's process group topology. The communicator handshake between rank 0 and the vLLM server fails under FSDP.
+
+### Phase 4: FSDP + Colocate Mode (current, working)
+
+The key insight: **server mode was the problem, not FSDP.** Colocate mode puts vLLM on the training GPUs -- no separate server, no VLLMClient, no NCCL weight-sync channel. FSDP + colocate works natively because:
+- Weight sync is in-process (TRL merges LoRA, pushes to local vLLM engine)
+- All ranks generate in parallel (no rank-0 bottleneck)
+- Model sharded across GPUs (2.7 GB/GPU instead of 16 GB)
+
+## Other Bugs Found and Fixed
+
+| Bug | Impact | Fix |
+|-----|--------|-----|
+| `torch.cuda.empty_cache()` only on rank 0 | GPU memory grew 36->55 GB on ranks 1-4 over 100 steps | Added `CudaCacheClearCallback` (runs on all ranks after each step) |
+| `mask_truncated_completions=True` | Masked ~37% of episodes (failures) from GRPO loss -- positive-only training | Set to `False` |
+| `plot_rewards` read 4 CSV columns, file has 3 | Reward plot crashed silently at training end | Fixed to read 2 columns |
+| `num_generations=15` with 5 ranks, accum=2 | 15/(5*2)=1.5 -- uneven gradient accumulation | Changed to 24 (for FSDP) or 20 (for DDP) |
+| `_vllm_lock` serialized all vLLM calls | 15 concurrent episodes waited on a single lock | Disabled in server mode (HTTP is thread-safe) |
+| TRL compat patch for logprob format | vLLM 0.11.2 wraps logprobs in lists, TRL 0.29.0 expects this | Patch is a no-op (formats already match) but harmless |
+
+## Known Caveats
+
+### Logprob context mismatch (prompt_ids fix)
+
+The OOM fix only keeps the first turn's prompt_ids. During backward pass, TRL computes current-policy logprobs with only the initial prompt as context, while reference logprobs had full per-turn context. The importance ratio is biased for later turns, but GRPO clipping limits damage. Successful episodes (1-3 turns) are barely affected.
+
+**Why we accept this:** Without the fix, 48K+ token sequences caused 14 GB logits tensors that OOM'd on 80 GB GPUs.
+
+### requests.Session thread safety (server mode only)
+
+With the vLLM lock removed in server mode, multiple threads share VLLMClient's requests.Session. The library documents Session as not thread-safe, but 16,000+ generations with zero errors observed. Re-enable the lock if intermittent HTTP errors appear.
 
 ## Project Structure
 
 ```
 kube-sre-gym/
-├── train.py                    # GRPO training loop (TRL 0.29.0 + vLLM server mode)
-├── eval.py                     # Base vs trained model comparison
-├── models.py                   # Action, Observation, State, ScenarioSpec, AdversarialScenarioSpec
-├── client.py                   # KubeSreGymEnv WebSocket client
-├── plot_rewards.py             # Reward curve visualization
-├── server/
-│   ├── app.py                  # FastAPI + WebSocket server
-│   ├── kube_sre_gym_environment.py  # Core: reset → inject → step → judge → reward
-│   ├── k8s_backend.py          # K8s auth, command execution, cluster reset (rollout restart)
-│   ├── k8s_commands.py         # kubectl command handlers (get/describe/logs/set/patch/scale/...)
-│   ├── k8s_injectors.py        # Fault injection via K8s API (11 types)
-│   ├── judge.py                # LLMJudge (per-step) + AdversarialJudge (phase-aware scoring)
-│   ├── curriculum.py           # Difficulty tiers, mastery tracking, fault selection, persona
-│   ├── scenario_generator.py   # Scenario pool + LLM-generated scenarios
-│   ├── adversarial_designer.py # LLM-designed multi-fault incidents
-│   ├── llm_client.py           # OpenAI/HF/Anthropic LLM client with retries
-│   └── constants.py            # Cluster topology, healthy state, namespace isolation
-├── sample_app/
-│   ├── namespaces.yaml         # payments, frontend, auth, hackathon (+ per-worker copies)
-│   └── base/                   # Healthy deployment manifests
-├── deploy/
-│   ├── setup.sh                # Full setup: k3s, venvs, models, sample app
-│   └── start.sh                # Simple single-GPU launcher
-├── launch_optimized.sh         # Multi-GPU orchestrator (tmux session 'sre-opt')
-└── tests/
-    ├── test_prompt_budget.py        # Prompt token budget tests
-    ├── test_worker_local_views.py   # Namespace isolation tests
-    └── test_judge_verify_fallback.py # Judge fail-closed + prompt trimming tests
++-- train.py                    # GRPO training loop (TRL + vLLM colocate/server)
++-- launch_fsdp.sh              # FSDP2 colocate launcher (recommended)
++-- launch_optimized.sh         # DDP server mode launcher (legacy)
++-- fsdp2_6gpu.yaml             # Accelerate config for FSDP2 on 6 GPUs
++-- eval.py                     # Base vs trained model comparison
++-- models.py                   # Action, Observation, State, ScenarioSpec
++-- client.py                   # KubeSreGymEnv WebSocket client
++-- server/
+|   +-- app.py                  # FastAPI + WebSocket server
+|   +-- kube_sre_gym_environment.py  # Core: reset -> inject -> step -> judge -> reward
+|   +-- k8s_backend.py          # K8s auth, command execution, cluster reset
+|   +-- k8s_commands.py         # kubectl command handlers
+|   +-- k8s_injectors.py        # Fault injection via K8s API (11 types)
+|   +-- judge.py                # LLMJudge + AdversarialJudge
+|   +-- curriculum.py           # Difficulty tiers, mastery tracking
+|   +-- scenario_generator.py   # Scenario pool + LLM-generated scenarios
+|   +-- adversarial_designer.py # LLM-designed multi-fault incidents
+|   +-- llm_client.py           # OpenAI/HF/Anthropic LLM client
+|   +-- constants.py            # Cluster topology, healthy state
++-- sample_app/                 # Healthy deployment manifests
++-- deploy/
+|   +-- setup.sh                # Full setup: k3s, venvs, models, sample app
+|   +-- start.sh                # Simple single-GPU launcher
++-- tests/                      # Prompt budget, namespace isolation, judge tests
 ```
-
-
-## Known Issues & Caveats
-
-### Logprob context mismatch (prompt_ids fix)
-
-The OOM fix in rollout_once only keeps the first turn's prompt_ids instead of
-accumulating across all turns. This means during the backward pass, TRL computes
-current-policy logprobs with only the initial prompt as context, while the reference
-logprobs (from generation) were computed with the full per-turn context including
-observations and feedback.
-
-**Impact:** The importance ratio (new/ref logprobs) is biased for later turns in
-multi-turn episodes. GRPO's clipping (eps_clip) limits the damage. In practice,
-successful episodes (1-3 turns) are barely affected since the first turn's context
-is nearly complete. Failed episodes (15+ turns) have noisier gradients but receive
-strong negative reward regardless.
-
-**Why we accept this:** Without the fix, accumulated prompt_ids created 48K+ token
-sequences causing 14 GB logits tensors that OOM'd on 80 GB GPUs. The tradeoff
-(noisy gradients vs. training crash) is clear.
-
-### requests.Session thread safety
-
-With the vLLM lock removed in server mode, multiple episode threads share the
-VLLMClient's requests.Session concurrently. The requests library officially
-documents Session as not thread-safe. In practice, our usage (read-only config,
-independent POST requests) works without issues -- 16,000+ generations with zero
-errors observed. If intermittent HTTP errors appear, re-enable the lock by removing
-the contextlib.nullcontext() override in main().
