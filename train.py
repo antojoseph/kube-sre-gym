@@ -93,6 +93,15 @@ if __name__ != "__main__":
 else:
     patch_trl_vllm_compat()
 
+# Patch vLLM LLM to always use enforce_eager=True (required for Qwen3 thinking mode).
+# Without this, CUDA graphs produce garbled output in colocate mode.
+import vllm as _vllm
+_original_LLM = _vllm.LLM
+def _patched_LLM(*args, **kwargs):
+    kwargs.setdefault('enforce_eager', True)
+    return _original_LLM(*args, **kwargs)
+_vllm.LLM = _patched_LLM
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
