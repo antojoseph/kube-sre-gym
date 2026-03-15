@@ -14,7 +14,17 @@
 set -euo pipefail
 
 NUM_WORKERS=${1:-16}
-MODEL_ID="Qwen/Qwen3-8B"
+
+# Warmstart from latest DDP checkpoint if available
+CKPT=$(find ~/kube-sre-gym/outputs -name 'checkpoint-*' -type d 2>/dev/null | sort -t- -k2 -n | tail -1)
+if [ -n "$CKPT" ] && [ -f "$CKPT/adapter_config.json" ]; then
+  MODEL_ID="$CKPT"
+  echo "Warmstarting from: $CKPT"
+else
+  MODEL_ID="Qwen/Qwen3-8B"
+  echo "No checkpoint found, starting from base model"
+fi
+
 JUDGE_MODEL="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
 JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-8192}
 JUDGE_PORT=8002
@@ -24,6 +34,7 @@ echo "=========================================="
 echo "FSDP2 Colocate Training (6 GPUs)"
 echo "  Train+Gen: GPUs 0-5 (FSDP2, colocate vLLM)"
 echo "  Judge: ${JUDGE_MODEL} (GPUs 6-7, TP=2)"
+echo "  Model: ${MODEL_ID}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
 echo "=========================================="
 
