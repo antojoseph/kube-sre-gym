@@ -5,7 +5,10 @@ from typing import Dict
 from openenv.core.client_types import StepResult
 from openenv.core import EnvClient
 
-from .models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
+try:
+    from .models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
+except ImportError:
+    from models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
 
 
 class KubeSreGymEnv(

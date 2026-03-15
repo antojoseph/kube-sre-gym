@@ -51,6 +51,11 @@ try:
 except ImportError:
     from . import KubeSreGymEnv, KubeSreGymAction
 
+try:
+    from .prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+except ImportError:
+    from prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+
 
 # ---- TRL 0.29.0 / vLLM 0.11.x compatibility ----
 # TRL 0.29.0 expects vLLM logprobs as list-of-lists (top-k per token),
@@ -366,20 +371,8 @@ def parse_commands(text: str) -> list[str]:
 
 
 def apply_chat_template(tokenizer, messages):
-    """Apply chat template with fallback if enable_thinking is not supported."""
-    try:
-        return tokenizer.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=False,
-            enable_thinking=False,
-        )
-    except TypeError:
-        return tokenizer.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=False,
-        )
+    """Render a prompt with thinking disabled and no empty think preamble."""
+    return apply_chat_template_without_thinking(tokenizer, messages)
 
 
 # ============================================================
@@ -493,12 +486,15 @@ def rollout_once(
         completion_ids.extend(rollout_outputs["completion_ids"])
         logprobs.extend(rollout_outputs["logprobs"])
 
-        # Decode and strip thinking tags. <think>/<\/think> are NOT special tokens
-        # in Qwen3 (token 151668), so skip_special_tokens doesn't remove them.
-        # The merged checkpoint generates these more than base+LoRA adapters.
-        completion_text = tokenizer.decode(
-            rollout_outputs["completion_ids"], skip_special_tokens=True
-        ).replace("<think>", "").replace("</think>", "").strip()
+        # Strip whole reasoning blocks before parsing commands. Qwen emits
+        # <think>...</think> as normal text tokens, so skip_special_tokens
+        # does not remove them.
+        completion_text = strip_think_blocks(
+            tokenizer.decode(
+                rollout_outputs["completion_ids"],
+                skip_special_tokens=True,
+            )
+        )
 
         # Parse and execute commands on real cluster
         commands = parse_commands(completion_text)

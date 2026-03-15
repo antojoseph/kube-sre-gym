@@ -28,6 +28,11 @@ from vllm import LLM, SamplingParams
 
 from kube_sre_gym import KubeSreGymEnv, KubeSreGymAction
 
+try:
+    from .prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+except ImportError:
+    from prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -114,20 +119,8 @@ def parse_commands(text: str) -> list[str]:
 
 
 def apply_chat_template(tokenizer, messages):
-    """Apply chat template with fallback."""
-    try:
-        return tokenizer.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=False,
-            enable_thinking=False,
-        )
-    except TypeError:
-        return tokenizer.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=False,
-        )
+    """Render a prompt with thinking disabled and no empty think preamble."""
+    return apply_chat_template_without_thinking(tokenizer, messages)
 
 
 # ============================================================
@@ -198,7 +191,7 @@ def run_episode(
         if lora_request is not None:
             gen_kwargs["lora_request"] = lora_request
         outputs = llm.generate(**gen_kwargs)
-        completion_text = outputs[0].outputs[0].text
+        completion_text = strip_think_blocks(outputs[0].outputs[0].text)
 
         # Parse and execute commands
         commands = parse_commands(completion_text)

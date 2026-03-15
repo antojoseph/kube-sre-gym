@@ -1,7 +1,11 @@
 """Kube SRE Gym Environment."""
 
-from .client import KubeSreGymEnv
-from .models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
+try:
+    from .client import KubeSreGymEnv
+    from .models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
+except ImportError:
+    from client import KubeSreGymEnv
+    from models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
 
 __all__ = [
     "KubeSreGymAction",
@@ -24,7 +28,10 @@ def get_training_utils():
         SYSTEM_PROMPT = tu["SYSTEM_PROMPT"]
         rollout_once = tu["rollout_once"]
     """
-    from . import train as _train
+    try:
+        from . import train as _train
+    except ImportError:
+        import train as _train
     return {
         "SYSTEM_PROMPT": _train.SYSTEM_PROMPT,
         "rollout_once": _train.rollout_once,
