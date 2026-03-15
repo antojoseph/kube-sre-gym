@@ -639,6 +639,15 @@ class TemperatureAnnealCallback(TrainerCallback):
             )
             self._applied = True
 
+
+
+class CudaCacheClearCallback(TrainerCallback):
+    """Clear CUDA cache on ALL ranks after each step to prevent memory growth."""
+
+    def on_step_end(self, args: TrainingArguments, state: TrainerState,
+                    control: TrainerControl, **kwargs):
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 # ============================================================
 # Reward visualization
 # ============================================================
@@ -906,6 +915,7 @@ def main() -> None:
 
     callbacks.append(TemperatureAnnealCallback(end_temp=0.9, anneal_step=20))
     logger.info("Temperature anneal: 1.3 -> 0.9 at step 20")
+    callbacks.append(CudaCacheClearCallback())
 
     trainer = GRPOTrainer(
         model=args.model_id,
