@@ -709,6 +709,21 @@ def plot_rewards(csv_path: Path, out_path: Path = None):
     logger.info(f"Reward plot saved to {save_path}")
 
 
+
+def _assign_workers(all_envs: list, rank: int, world_size: int) -> list:
+    """Assign a contiguous chunk of env workers to this DDP/FSDP rank."""
+    n = len(all_envs)
+    chunk = n // world_size
+    remainder = n % world_size
+    if rank < remainder:
+        start = rank * (chunk + 1)
+        count = chunk + 1
+    else:
+        start = remainder * (chunk + 1) + (rank - remainder) * chunk
+        count = chunk
+    return all_envs[start:start + count]
+
+
 # ============================================================
 # Main
 # ============================================================
@@ -740,15 +755,26 @@ def main() -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # ---- Connect to OpenEnv server(s) ----
-    # Multiple workers run on consecutive ports for parallel episodes.
+    # In colocate mode, each FSDP rank runs its own rollout_func and needs
+    # its own subset of env workers. In server mode, only rank 0 runs rollouts.
     base_port = int(args.env_url.rsplit(":", 1)[-1])
     base_url = args.env_url.rsplit(":", 1)[0]
-    envs = []
+    all_envs = []
     for i in range(args.num_env_workers):
         url = f"{base_url}:{base_port + i}"
-        envs.append(KubeSreGymEnv(base_url=url))
-        logger.info(f"  Connected to env worker {i}: {url}")
-    env = envs[0]  # backwards compat for single-worker mode
+        all_envs.append(KubeSreGymEnv(base_url=url))
+
+    if args.vllm_mode == "colocate":
+        # Colocate: each rank runs rollout_func, partition workers
+        _rank = int(os.environ.get("RANK", 0))
+        _world = int(os.environ.get("WORLD_SIZE", 1))
+        envs = _assign_workers(all_envs, _rank, _world)
+        logger.info(f"  Rank {_rank}/{_world}: {len(envs)} env workers assigned")
+    else:
+        # Server: only rank 0 runs rollout_func, uses all workers
+        envs = all_envs
+        logger.info(f"  Connected to {len(envs)} env workers")
+    env = envs[0] if envs else all_envs[0]
 
     # ---- Dataset (each entry triggers one episode) ----
     dataset_prompt = "Diagnose and fix this Kubernetes incident."
