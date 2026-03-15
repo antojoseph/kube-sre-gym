@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,44 +11,291 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import server.k8s_backend as k8s_backend_module
 from server.app import configure_logging
+from server.base_manifest_registry import BaseManifestRegistry, NamespaceResources
 from server.k8s_backend import K8sBackend, ResetResult
 from server.kube_sre_gym_environment import KubeSreGymEnvironment, ResetFailedError
 
 
+def test_base_manifest_registry_rewrites_worker_namespace_and_keeps_single_container():
+    registry = BaseManifestRegistry(Path(__file__).resolve().parents[1] / "sample_app")
+
+    resources = registry.namespace_resources("payments-13")
+    gateway = resources.deployments["payment-gateway"]
+
+    assert gateway["metadata"]["namespace"] == "payments-13"
+    assert [c["name"] for c in gateway["spec"]["template"]["spec"]["containers"]] == [
+        "payment-gateway"
+    ]
+    assert registry.expected_ready_replicas("payments-13") == 4
+
+
 def test_wait_for_reset_readiness_returns_structured_failure(monkeypatch):
     backend = K8sBackend.__new__(K8sBackend)
-    health = {
+    readiness = {
         "payments": {
-            "payment-gateway-0": {"status": "Running", "ready": False},
+            "payment-gateway": {
+                "exists": True,
+                "selector": {"app": "payment-gateway"},
+                "desired": 2,
+                "updated": 1,
+                "ready": 0,
+                "available": 0,
+                "generation": 7,
+                "observed_generation": 6,
+            },
         }
     }
 
-    monkeypatch.setattr(backend, "_collect_reset_health", lambda namespaces: health)
+    monkeypatch.setattr(backend, "_collect_reset_deployment_readiness", lambda namespaces: readiness)
+    monkeypatch.setattr(
+        backend,
+        "_sample_deployment_pods",
+        lambda namespace, selector, limit=3: ["payment-gateway-0=CrashLoopBackOff"],
+    )
     monkeypatch.setattr(k8s_backend_module, "RESET_MAX_POLLS", 2)
     monkeypatch.setattr(k8s_backend_module.time, "sleep", lambda _: None)
 
-    result = backend._wait_for_reset_readiness(["payments"])
+    result = backend._wait_for_reset_readiness(["payments"], "in_place")
 
     assert result == ResetResult(
         success=False,
-        unhealthy_pods=[
-            "payments/payment-gateway-0=Running/NotReady",
-            "payments/<ready-pods>=0/4",
+        blocking_resources=[
+            "payments/payment-gateway=updated 1/2, ready 0/2, available 0/2, observed 6/7",
+            "payments/payment-gateway pods: payment-gateway-0=CrashLoopBackOff",
         ],
         poll_count=2,
+        mode="in_place",
     )
+
+
+def test_wait_for_reset_readiness_uses_deployment_status_not_namespace_pods(monkeypatch):
+    backend = K8sBackend.__new__(K8sBackend)
+    readiness = {
+        "payments": {
+            "payment-gateway": {
+                "exists": True,
+                "selector": {"app": "payment-gateway"},
+                "desired": 2,
+                "updated": 2,
+                "ready": 2,
+                "available": 2,
+                "generation": 7,
+                "observed_generation": 7,
+            },
+        }
+    }
+
+    monkeypatch.setattr(backend, "_collect_reset_deployment_readiness", lambda namespaces: readiness)
+    monkeypatch.setattr(
+        backend,
+        "_sample_deployment_pods",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("pod sampling should not run")),
+    )
+    monkeypatch.setattr(k8s_backend_module.time, "sleep", lambda _: None)
+
+    result = backend._wait_for_reset_readiness(["payments"], "in_place")
+
+    assert result == ResetResult(
+        success=True,
+        blocking_resources=[],
+        poll_count=1,
+        mode="in_place",
+    )
+
+
+def test_restore_namespace_resources_replaces_extra_containers_and_skips_rollout_restart():
+    canonical_deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "payment-gateway", "namespace": "payments"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app": "payment-gateway"}},
+            "template": {
+                "metadata": {"labels": {"app": "payment-gateway"}},
+                "spec": {
+                    "containers": [
+                        {"name": "payment-gateway", "image": "nginx:1.25"},
+                    ]
+                },
+            },
+        },
+    }
+
+    class FakeAppsV1:
+        def __init__(self):
+            self.replaced = []
+
+        def read_namespaced_deployment(self, name, namespace):
+            return SimpleNamespace(metadata=SimpleNamespace(resource_version="7"))
+
+        def replace_namespaced_deployment(self, name, namespace, body):
+            self.replaced.append((name, namespace, body))
+
+    backend = K8sBackend.__new__(K8sBackend)
+    backend.base_registry = SimpleNamespace(
+        namespace_resources=lambda namespace: NamespaceResources(
+            deployments={"payment-gateway": canonical_deployment},
+            services={},
+        )
+    )
+    backend.apps_v1 = FakeAppsV1()
+    backend.v1 = SimpleNamespace()
+    backend.commands = SimpleNamespace(
+        rollout_restart=lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("rollout_restart should not be called during reset")
+        )
+    )
+
+    backend._restore_namespace_resources("payments")
+
+    assert len(backend.apps_v1.replaced) == 1
+    _, namespace, body = backend.apps_v1.replaced[0]
+    assert namespace == "payments"
+    assert body["metadata"]["resourceVersion"] == "7"
+    assert [c["name"] for c in body["spec"]["template"]["spec"]["containers"]] == [
+        "payment-gateway"
+    ]
+
+
+def test_replace_service_from_manifest_preserves_cluster_ip():
+    canonical_service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "payment-gateway", "namespace": "payments"},
+        "spec": {
+            "selector": {"app": "payment-gateway"},
+            "ports": [{"port": 80, "targetPort": 80}],
+            "type": "ClusterIP",
+        },
+    }
+
+    class FakeCoreV1:
+        def __init__(self):
+            self.replaced = []
+
+        def read_namespaced_service(self, name, namespace):
+            return SimpleNamespace(
+                metadata=SimpleNamespace(resource_version="11"),
+                spec=SimpleNamespace(
+                    cluster_ip="10.0.0.1",
+                    cluster_ips=["10.0.0.1"],
+                    ip_families=["IPv4"],
+                    ip_family_policy="SingleStack",
+                    session_affinity="None",
+                    internal_traffic_policy="Cluster",
+                    health_check_node_port=None,
+                    ports=[],
+                ),
+            )
+
+        def replace_namespaced_service(self, name, namespace, body):
+            self.replaced.append((name, namespace, body))
+
+    backend = K8sBackend.__new__(K8sBackend)
+    backend.v1 = FakeCoreV1()
+
+    backend._replace_service_from_manifest("payments", canonical_service)
+
+    assert len(backend.v1.replaced) == 1
+    _, namespace, body = backend.v1.replaced[0]
+    assert namespace == "payments"
+    assert body["metadata"]["resourceVersion"] == "11"
+    assert body["spec"]["clusterIP"] == "10.0.0.1"
+    assert body["spec"]["clusterIPs"] == ["10.0.0.1"]
+
+
+def test_ensure_worker_namespaces_bootstraps_missing_services_and_deployments():
+    canonical_service = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": "payment-gateway", "namespace": "payments-13"},
+        "spec": {
+            "selector": {"app": "payment-gateway"},
+            "ports": [{"port": 80, "targetPort": 80}],
+            "type": "ClusterIP",
+        },
+    }
+    canonical_deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "payment-gateway", "namespace": "payments-13"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app": "payment-gateway"}},
+            "template": {
+                "metadata": {"labels": {"app": "payment-gateway"}},
+                "spec": {"containers": [{"name": "payment-gateway", "image": "nginx:1.25"}]},
+            },
+        },
+    }
+
+    class FakeCoreV1:
+        def __init__(self):
+            self.created_namespaces = []
+            self.created_services = []
+
+        def read_namespace(self, namespace):
+            raise k8s_backend_module.ApiException(status=404)
+
+        def create_namespace(self, body):
+            self.created_namespaces.append(body.metadata.name)
+
+        def read_namespaced_service(self, name, namespace):
+            raise k8s_backend_module.ApiException(status=404)
+
+        def create_namespaced_service(self, namespace, body):
+            self.created_services.append((namespace, body))
+
+    class FakeAppsV1:
+        def __init__(self):
+            self.created_deployments = []
+
+        def read_namespaced_deployment(self, name, namespace):
+            raise k8s_backend_module.ApiException(status=404)
+
+        def create_namespaced_deployment(self, namespace, body):
+            self.created_deployments.append((namespace, body))
+
+    backend = K8sBackend.__new__(K8sBackend)
+    backend.app_namespaces = ["payments-13", "frontend-13", "auth-13", "hackathon-13"]
+    backend.managed_namespaces = ["payments-13"]
+    backend.base_registry = SimpleNamespace(
+        namespace_resources=lambda namespace: NamespaceResources(
+            deployments={"payment-gateway": canonical_deployment},
+            services={"payment-gateway": canonical_service},
+        )
+    )
+    backend.v1 = FakeCoreV1()
+    backend.apps_v1 = FakeAppsV1()
+
+    backend._ensure_worker_namespaces()
+
+    assert backend.v1.created_services[0][0] == "payments-13"
+    assert backend.apps_v1.created_deployments[0][0] == "payments-13"
+    assert "payments-13" in backend.v1.created_namespaces
 
 
 def test_reset_cluster_retries_once_before_succeeding():
     class StubBackend:
         def __init__(self):
-            self.calls = 0
+            self.modes = []
 
-        def reset(self):
-            self.calls += 1
-            if self.calls == 1:
-                return ResetResult(success=False, unhealthy_pods=["payments/pod-0=Pending"], poll_count=45)
-            return ResetResult(success=True, unhealthy_pods=[], poll_count=3)
+        def reset(self, mode="in_place"):
+            self.modes.append(mode)
+            if len(self.modes) == 1:
+                return ResetResult(
+                    success=False,
+                    blocking_resources=["payments/payment-gateway=Missing"],
+                    poll_count=45,
+                    mode=mode,
+                )
+            return ResetResult(
+                success=True,
+                blocking_resources=[],
+                poll_count=3,
+                mode=mode,
+            )
 
     env = KubeSreGymEnvironment.__new__(KubeSreGymEnvironment)
     env.backend = StubBackend()
@@ -55,17 +303,22 @@ def test_reset_cluster_retries_once_before_succeeding():
     result = env._reset_cluster()
 
     assert result.success is True
-    assert env.backend.calls == 2
+    assert env.backend.modes == ["in_place", "recreate"]
 
 
 def test_reset_cluster_raises_after_second_failed_attempt():
     class StubBackend:
         def __init__(self):
-            self.calls = 0
+            self.modes = []
 
-        def reset(self):
-            self.calls += 1
-            return ResetResult(success=False, unhealthy_pods=["payments/pod-0=Pending"], poll_count=45)
+        def reset(self, mode="in_place"):
+            self.modes.append(mode)
+            return ResetResult(
+                success=False,
+                blocking_resources=["payments/payment-gateway=Missing"],
+                poll_count=45,
+                mode=mode,
+            )
 
     env = KubeSreGymEnvironment.__new__(KubeSreGymEnvironment)
     env.backend = StubBackend()
@@ -73,7 +326,7 @@ def test_reset_cluster_raises_after_second_failed_attempt():
     with pytest.raises(ResetFailedError, match="Cluster reset failed after 2 attempts"):
         env._reset_cluster()
 
-    assert env.backend.calls == 2
+    assert env.backend.modes == ["in_place", "recreate"]
 
 
 def test_configure_logging_preserves_existing_handlers():

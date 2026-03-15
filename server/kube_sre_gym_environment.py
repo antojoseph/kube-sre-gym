@@ -194,28 +194,31 @@ class KubeSreGymEnvironment(Environment):
 
     def _reset_cluster(self):
         last_result = None
-        for attempt in range(2):
-            last_result = self.backend.reset()
+        reset_modes = ("in_place", "recreate")
+        for attempt, mode in enumerate(reset_modes):
+            last_result = self.backend.reset(mode=mode)
             if last_result.success:
                 logger.info(
-                    "Cluster reset complete (attempt=%s poll_count=%s)",
+                    "Cluster reset complete (attempt=%s mode=%s poll_count=%s)",
                     attempt + 1,
+                    last_result.mode,
                     last_result.poll_count,
                 )
                 return last_result
 
             logger.warning(
-                "Cluster reset attempt %s timed out after %s polls — unhealthy: %s",
+                "Cluster reset attempt %s timed out after %s polls (mode=%s) — blocking: %s",
                 attempt + 1,
                 last_result.poll_count,
-                last_result.unhealthy_pods[:5],
+                last_result.mode,
+                last_result.blocking_resources[:5],
             )
-            if attempt == 0:
-                logger.info("Retrying cluster reset once before starting a new episode")
+            if attempt == 0 and len(reset_modes) > 1:
+                logger.info("Retrying cluster reset once in hard-recreate mode")
 
-        unhealthy_preview = last_result.unhealthy_pods[:5] if last_result else []
+        blocking_preview = last_result.blocking_resources[:5] if last_result else []
         raise ResetFailedError(
-            f"Cluster reset failed after 2 attempts; unhealthy={unhealthy_preview}"
+            f"Cluster reset failed after 2 attempts; blocking={blocking_preview}"
         )
 
     def _build_cluster_summary(self, include_events: bool) -> str:
