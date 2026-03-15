@@ -16,7 +16,7 @@ set -euo pipefail
 NUM_WORKERS=${1:-16}
 
 # Warmstart from latest DDP checkpoint if available
-CKPT=~/kube-sre-gym/outputs/merged-checkpoint-160
+CKPT=""
 if [ -n "$CKPT" ] && [ -f "$CKPT/config.json" ]; then
   MODEL_ID="$CKPT"
   echo "Warmstarting from: $CKPT"
