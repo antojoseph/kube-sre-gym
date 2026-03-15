@@ -493,7 +493,11 @@ def rollout_once(
         completion_ids.extend(rollout_outputs["completion_ids"])
         logprobs.extend(rollout_outputs["logprobs"])
 
-        completion_text = rollout_outputs.get("text") or tokenizer.decode(
+        # Always decode with skip_special_tokens=True. In colocate mode, vLLM's
+        # sequence.text preserves <think>/<\/think> tags that break parse_commands.
+        # Server mode already decoded with skip_special_tokens=True, so both modes
+        # were generating thinking tokens — server just hid them.
+        completion_text = tokenizer.decode(
             rollout_outputs["completion_ids"], skip_special_tokens=True
         )
 
