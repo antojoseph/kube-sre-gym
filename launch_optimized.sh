@@ -17,6 +17,7 @@ NUM_WORKERS=${1:-16}
 MODEL_ID="Qwen/Qwen3-8B"
 JUDGE_MODEL="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
 JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-8192}
+MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-2816}
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
@@ -28,6 +29,7 @@ echo "  Train: GPUs 0-4 (5-GPU DDP, BF16 LoRA)"
 echo "  Judge: ${JUDGE_MODEL} (GPUs 5-6, TP=2)"
 echo "  Judge context: ${JUDGE_MAX_MODEL_LEN}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
+echo "  Prompt budget: ${MAX_PROMPT_TOKENS}"
 echo "=========================================="
 
 cd ~/kube-sre-gym
@@ -169,7 +171,7 @@ tmux new-window -t sre-opt -n "train" \
        --vllm-mode server \
        --vllm-server-url http://localhost:${AGENT_PORT} \
        --vllm-server-timeout 60 \
-       --max-prompt-tokens 2048 \
+       --max-prompt-tokens ${MAX_PROMPT_TOKENS} \
        --max-new-tokens 256 \
        --temperature 1.3 \
        --report-to ${REPORT_TO} \

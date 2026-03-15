@@ -17,6 +17,12 @@ DEFAULT_COMMAND_OUTPUT_CHARS = 500
 DEFAULT_CLUSTER_STATUS_CHARS = 800
 DEFAULT_HINT_CHARS = 160
 DEFAULT_INVALID_OUTPUT_CHARS = 300
+COMPACT_COMMAND_OUTPUT_CHARS = 240
+COMPACT_HINT_CHARS = 96
+TERSE_COMMAND_OUTPUT_CHARS = 120
+TERSE_HINT_CHARS = 64
+COMPACT_INVALID_OUTPUT_CHARS = 160
+TERSE_INVALID_OUTPUT_CHARS = 96
 EMPTY_THINK_PREAMBLE = "<think>\n\n</think>\n\n"
 _QWEN3_ACC_THINKING_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "qwen3_acc_thinking.jinja2"
 _QWEN3_ASSISTANT_REWRITE_MARKERS = (
@@ -30,6 +36,8 @@ class UserMessageVariant:
     content: str
     cluster_status_included: bool
     snapshot_chars: int
+    variant_name: str
+    compression_stage: int
 
 
 @dataclass
@@ -40,6 +48,9 @@ class PromptSelection:
     prompt_tokens: int
     cluster_status_included: bool
     snapshot_chars: int
+    variant_name: str
+    compression_stage: int
+    pre_compression_tokens: int
     over_budget: bool = False
 
 
@@ -432,6 +443,8 @@ def _build_variants(
             content=builder(include_cluster_status=True),
             cluster_status_included=has_cluster_status,
             snapshot_chars=len(cluster_status_text) if has_cluster_status else 0,
+            variant_name="full_with_snapshot",
+            compression_stage=0,
         )
     ]
     if has_cluster_status:
@@ -440,6 +453,8 @@ def _build_variants(
                 content=builder(include_cluster_status=False),
                 cluster_status_included=False,
                 snapshot_chars=0,
+                variant_name="full_no_snapshot",
+                compression_stage=1,
             )
         )
     return variants
@@ -509,17 +524,86 @@ def build_feedback_message_variants(
     hint_chars: int = DEFAULT_HINT_CHARS,
 ) -> list[UserMessageVariant]:
     cluster_status = _truncate_text(getattr(observation, "cluster_status_summary", "") or "", cluster_status_chars)
-    return _build_variants(
-        lambda *, include_cluster_status: build_feedback_message(
-            command_events,
-            observation,
-            include_cluster_status=include_cluster_status,
-            command_output_chars=command_output_chars,
-            cluster_status_chars=cluster_status_chars,
-            hint_chars=hint_chars,
+    has_cluster_status = bool(cluster_status)
+    latest_command_events = command_events[-1:] if command_events else command_events
+    variants = [
+        UserMessageVariant(
+            content=build_feedback_message(
+                command_events,
+                observation,
+                include_cluster_status=True,
+                command_output_chars=command_output_chars,
+                cluster_status_chars=cluster_status_chars,
+                hint_chars=hint_chars,
+            ),
+            cluster_status_included=has_cluster_status,
+            snapshot_chars=len(cluster_status) if has_cluster_status else 0,
+            variant_name="full_with_snapshot",
+            compression_stage=0,
+        )
+    ]
+    if has_cluster_status:
+        variants.append(
+            UserMessageVariant(
+                content=build_feedback_message(
+                    command_events,
+                    observation,
+                    include_cluster_status=False,
+                    command_output_chars=command_output_chars,
+                    cluster_status_chars=cluster_status_chars,
+                    hint_chars=hint_chars,
+                ),
+                cluster_status_included=False,
+                snapshot_chars=0,
+                variant_name="full_no_snapshot",
+                compression_stage=1,
+            )
+        )
+    variants.extend([
+        UserMessageVariant(
+            content=build_feedback_message(
+                command_events,
+                observation,
+                include_cluster_status=False,
+                command_output_chars=COMPACT_COMMAND_OUTPUT_CHARS,
+                cluster_status_chars=cluster_status_chars,
+                hint_chars=COMPACT_HINT_CHARS,
+            ),
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="compact_all_events",
+            compression_stage=2,
         ),
-        cluster_status,
-    )
+        UserMessageVariant(
+            content=build_feedback_message(
+                latest_command_events,
+                observation,
+                include_cluster_status=False,
+                command_output_chars=COMPACT_COMMAND_OUTPUT_CHARS,
+                cluster_status_chars=cluster_status_chars,
+                hint_chars=COMPACT_HINT_CHARS,
+            ),
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="compact_latest_event",
+            compression_stage=3,
+        ),
+        UserMessageVariant(
+            content=build_feedback_message(
+                latest_command_events,
+                observation,
+                include_cluster_status=False,
+                command_output_chars=TERSE_COMMAND_OUTPUT_CHARS,
+                cluster_status_chars=cluster_status_chars,
+                hint_chars=TERSE_HINT_CHARS,
+            ),
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="terse_latest_event",
+            compression_stage=4,
+        ),
+    ])
+    return variants
 
 
 def build_invalid_output_message_variants(
@@ -531,13 +615,20 @@ def build_invalid_output_message_variants(
     cluster_status_chars: int = DEFAULT_CLUSTER_STATUS_CHARS,
     hint_chars: int = DEFAULT_HINT_CHARS,
 ) -> list[UserMessageVariant]:
-    invalid_text = _truncate_text((raw_text or "").strip() or "(empty response)", invalid_output_chars)
     cluster_status = _truncate_text(getattr(observation, "cluster_status_summary", "") or "", cluster_status_chars)
+    has_cluster_status = bool(cluster_status)
 
-    def _build(include_cluster_status: bool) -> str:
+    def _build(
+        include_cluster_status: bool,
+        *,
+        invalid_output_chars: int,
+        command_output_chars: int,
+        hint_chars: int,
+    ) -> str:
+        invalid_output = _truncate_text((raw_text or "").strip() or "(empty response)", invalid_output_chars)
         sections = [
             "Your last response did not contain a valid kubectl command.",
-            f"MODEL OUTPUT:\n{invalid_text}",
+            f"MODEL OUTPUT:\n{invalid_output}",
             format_observation(
                 observation,
                 include_cluster_status=include_cluster_status,
@@ -548,7 +639,62 @@ def build_invalid_output_message_variants(
         ]
         return "\n\n".join(section for section in sections if section)
 
-    return _build_variants(_build, cluster_status)
+    variants = [
+        UserMessageVariant(
+            content=_build(
+                True,
+                invalid_output_chars=invalid_output_chars,
+                command_output_chars=command_output_chars,
+                hint_chars=hint_chars,
+            ),
+            cluster_status_included=has_cluster_status,
+            snapshot_chars=len(cluster_status) if has_cluster_status else 0,
+            variant_name="full_with_snapshot",
+            compression_stage=0,
+        )
+    ]
+    if has_cluster_status:
+        variants.append(
+            UserMessageVariant(
+                content=_build(
+                    False,
+                    invalid_output_chars=invalid_output_chars,
+                    command_output_chars=command_output_chars,
+                    hint_chars=hint_chars,
+                ),
+                cluster_status_included=False,
+                snapshot_chars=0,
+                variant_name="full_no_snapshot",
+                compression_stage=1,
+            )
+        )
+    variants.extend([
+        UserMessageVariant(
+            content=_build(
+                False,
+                invalid_output_chars=COMPACT_INVALID_OUTPUT_CHARS,
+                command_output_chars=COMPACT_COMMAND_OUTPUT_CHARS,
+                hint_chars=COMPACT_HINT_CHARS,
+            ),
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="compact_no_snapshot",
+            compression_stage=2,
+        ),
+        UserMessageVariant(
+            content=_build(
+                False,
+                invalid_output_chars=TERSE_INVALID_OUTPUT_CHARS,
+                command_output_chars=TERSE_COMMAND_OUTPUT_CHARS,
+                hint_chars=TERSE_HINT_CHARS,
+            ),
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="terse_no_snapshot",
+            compression_stage=3,
+        ),
+    ])
+    return variants
 
 
 def choose_user_message_variant(
@@ -560,10 +706,13 @@ def choose_user_message_variant(
     chat_template: str | None = None,
 ) -> PromptSelection:
     last_selection: PromptSelection | None = None
+    pre_compression_tokens: int | None = None
     for variant in variants:
         messages = [*messages_prefix, {"role": "user", "content": variant.content}]
         prompt_text = render_conversation_prompt(tokenizer, messages, chat_template=chat_template)
         prompt_ids = tokenize_prompt(tokenizer, prompt_text)
+        if pre_compression_tokens is None:
+            pre_compression_tokens = len(prompt_ids)
         selection = PromptSelection(
             messages=messages,
             prompt_text=prompt_text,
@@ -571,6 +720,9 @@ def choose_user_message_variant(
             prompt_tokens=len(prompt_ids),
             cluster_status_included=variant.cluster_status_included,
             snapshot_chars=variant.snapshot_chars,
+            variant_name=variant.variant_name,
+            compression_stage=variant.compression_stage,
+            pre_compression_tokens=pre_compression_tokens,
             over_budget=len(prompt_ids) > max_prompt_tokens,
         )
         if not selection.over_budget:

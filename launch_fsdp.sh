@@ -15,6 +15,7 @@ set -euo pipefail
 
 NUM_WORKERS=${1:-16}
 SESSION_NAME=${SESSION_NAME:-sre-opt}
+MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-2816}
 
 # Restart from base Qwen unless a checkpoint is set explicitly.
 # The dead FSDP rollout should not be used as a warmstart.
@@ -38,6 +39,7 @@ echo "  Train+Gen: GPUs 0-5 (FSDP2, colocate vLLM)"
 echo "  Judge: ${JUDGE_MODEL} (GPUs 6-7, TP=2)"
 echo "  Model: ${MODEL_ID}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
+echo "  Prompt budget: ${MAX_PROMPT_TOKENS}"
 echo "=========================================="
 
 cd ~/kube-sre-gym
@@ -152,7 +154,7 @@ tmux new-window -t "${SESSION_NAME}" -n "train" \
        --max-steps 200 \
        --vllm-mode colocate \
        --vllm-gpu-memory-utilization 0.35 \
-       --max-prompt-tokens 2048 \
+       --max-prompt-tokens ${MAX_PROMPT_TOKENS} \
        --max-episode-tokens 12288 \
        --max-new-tokens 256 \
        --max-turns 12 \

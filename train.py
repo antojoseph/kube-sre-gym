@@ -29,6 +29,7 @@ from threading import Lock
 # Multiple threads can run K8s operations in parallel, but generation
 # must be serialized to avoid vLLM scheduler KeyError race condition.
 _vllm_lock = Lock()
+_prompt_budget_log_lock = Lock()
 
 # Help PyTorch reuse fragmented GPU memory (critical for TRL+vLLM colocate on 80GB)
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -56,6 +57,7 @@ except ImportError:
 try:
     from .prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
     from .rollout_transcript import (
+        PromptSelection,
         RolloutTranscript,
         build_assistant_history_alignment,
         build_feedback_message_variants,
@@ -71,6 +73,7 @@ try:
 except ImportError:
     from prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
     from rollout_transcript import (
+        PromptSelection,
         RolloutTranscript,
         build_assistant_history_alignment,
         build_feedback_message_variants,
@@ -385,6 +388,53 @@ def _first_mismatch_index(expected: list[int], actual: list[int]) -> int | None:
     return None
 
 
+def _log_prompt_budget_selection(
+    selection: PromptSelection,
+    *,
+    reason: str,
+    turn: int | None,
+    is_main_process: bool,
+    prompt_budget_event_counter: list[int] | None,
+) -> None:
+    if not is_main_process:
+        return
+    if selection.compression_stage <= 0 and not selection.over_budget:
+        return
+
+    turn_label = "Initial prompt" if turn is None else f"Turn {turn}"
+    log_fn = logger.warning if selection.over_budget else logger.info
+    log_fn(
+        "%s %s prompt compression: stage=%s variant=%s tokens=%s pre_compression_tokens=%s "
+        "cluster_status_included=%s snapshot_chars=%s",
+        turn_label,
+        reason,
+        selection.compression_stage,
+        selection.variant_name,
+        selection.prompt_tokens,
+        selection.pre_compression_tokens,
+        selection.cluster_status_included,
+        selection.snapshot_chars,
+    )
+
+    if prompt_budget_event_counter is None:
+        return
+
+    try:
+        import wandb
+        if wandb.run is None:
+            return
+        with _prompt_budget_log_lock:
+            prompt_budget_event_counter[0] += 1
+            wandb.log({
+                "prompt_budget/event": prompt_budget_event_counter[0],
+                "prompt_budget/compression_stage": selection.compression_stage,
+                "prompt_budget/selected_tokens": selection.prompt_tokens,
+                "prompt_budget/pre_compression_tokens": selection.pre_compression_tokens,
+            })
+    except Exception:
+        pass
+
+
 # ============================================================
 # Rollout — one full SRE episode
 # ============================================================
@@ -398,6 +448,7 @@ def rollout_once(
     max_prompt_tokens: int,
     max_episode_tokens: int,
     rollout_chat_template: str | None = None,
+    prompt_budget_event_counter: list[int] | None = None,
 ) -> dict[str, list]:
     """Run one full K8s incident episode with an append-only transcript."""
     result = env.reset()
@@ -413,6 +464,13 @@ def rollout_once(
         build_observation_message_variants(observation),
         max_prompt_tokens=max_prompt_tokens,
         chat_template=rollout_chat_template,
+    )
+    _log_prompt_budget_selection(
+        prompt_selection,
+        reason="initial observation",
+        turn=None,
+        is_main_process=is_main_process,
+        prompt_budget_event_counter=prompt_budget_event_counter,
     )
 
     if prompt_selection.over_budget:
@@ -618,6 +676,13 @@ def rollout_once(
                 max_prompt_tokens=max_prompt_tokens,
                 chat_template=rollout_chat_template,
             )
+            _log_prompt_budget_selection(
+                prompt_selection,
+                reason="invalid-output feedback",
+                turn=_turn + 1,
+                is_main_process=is_main_process,
+                prompt_budget_event_counter=prompt_budget_event_counter,
+            )
             if prompt_selection.over_budget:
                 logger.warning(
                     "Ending episode because invalid-output feedback exceeds budget "
@@ -692,6 +757,13 @@ def rollout_once(
             build_feedback_message_variants(command_events, observation),
             max_prompt_tokens=max_prompt_tokens,
             chat_template=rollout_chat_template,
+        )
+        _log_prompt_budget_selection(
+            prompt_selection,
+            reason="environment feedback",
+            turn=_turn + 1,
+            is_main_process=is_main_process,
+            prompt_budget_event_counter=prompt_budget_event_counter,
         )
         if prompt_selection.over_budget:
             logger.warning(
@@ -1029,6 +1101,7 @@ def main() -> None:
     distributed_state.wait_for_everyone()
 
     episode_counter = [0]  # main-process global counter
+    prompt_budget_event_counter = [0]
     all_rewards = []  # track all episode rewards for running stats
     reward_sum = [0.0]
     best_reward = [float("-inf")]
@@ -1118,6 +1191,7 @@ def main() -> None:
                 max_prompt_tokens=args.max_prompt_tokens,
                 max_episode_tokens=args.max_episode_tokens,
                 rollout_chat_template=rollout_chat_template,
+                prompt_budget_event_counter=prompt_budget_event_counter,
             )
 
         # Parallel episodes across env workers, in batches of num_workers.
@@ -1197,16 +1271,17 @@ def main() -> None:
     )
 
     # ---- Train ----
-    # Define custom wandb step metric for episode-level logging.
+    # Define custom wandb step metrics for rollout-level logging.
     # TRL's trainer owns the global wandb step (increases every gradient step),
-    # so episode/* metrics must use their own step axis to avoid being rejected
-    # as "less than current step".
+    # so custom rollout metrics use their own step axes.
     if is_main_process:
         try:
             import wandb
             if wandb.run is not None:
                 wandb.define_metric("episode/number")
                 wandb.define_metric("episode/*", step_metric="episode/number")
+                wandb.define_metric("prompt_budget/event")
+                wandb.define_metric("prompt_budget/*", step_metric="prompt_budget/event")
         except Exception:
             pass
 

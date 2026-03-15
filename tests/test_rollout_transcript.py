@@ -14,6 +14,7 @@ from prompt_utils import apply_chat_template_without_thinking
 from rollout_transcript import (
     build_assistant_history_alignment,
     build_feedback_message_variants,
+    build_invalid_output_message_variants,
     build_observation_message_variants,
     choose_user_message_variant,
     get_rollout_chat_template,
@@ -107,6 +108,17 @@ class FakeEnv:
         raise AssertionError(f"Unexpected command: {action.command}")
 
 
+def _variant_prompt_token_counts(tokenizer, messages_prefix, variants):
+    counts = []
+    for variant in variants:
+        prompt_text = render_conversation_prompt(
+            tokenizer,
+            [*messages_prefix, {"role": "user", "content": variant.content}],
+        )
+        counts.append(len(tokenize_prompt(tokenizer, prompt_text)))
+    return counts
+
+
 def _load_cached_qwen3_tokenizer():
     transformers = pytest.importorskip("transformers")
     snapshot_root = Path.home() / ".cache" / "huggingface" / "hub" / "models--Qwen--Qwen3-8B" / "snapshots"
@@ -140,7 +152,176 @@ def test_choose_user_message_variant_drops_cluster_status_before_failing():
 
     assert selection.over_budget is False
     assert selection.cluster_status_included is False
+    assert selection.variant_name == "full_no_snapshot"
+    assert selection.compression_stage == 1
     assert "CURRENT CLUSTER STATUS" not in selection.messages[-1]["content"]
+
+
+def test_feedback_prompt_selection_keeps_full_variant_when_it_fits():
+    tokenizer = CharTokenizer()
+    observation = SimpleNamespace(
+        command_output="frontend healthy",
+        cluster_status_summary="frontend healthy",
+        hint="Proceed carefully.",
+        steps_taken=1,
+        max_steps=15,
+    )
+    command_events = [{
+        "command": "kubectl get pods -A",
+        "output": "frontend-abc Running",
+        "hint": "No issues found.",
+    }]
+
+    selection = choose_user_message_variant(
+        tokenizer,
+        [{"role": "system", "content": "sys"}],
+        build_feedback_message_variants(command_events, observation),
+        max_prompt_tokens=4096,
+    )
+
+    assert selection.variant_name == "full_with_snapshot"
+    assert selection.compression_stage == 0
+    assert selection.cluster_status_included is True
+
+
+def test_feedback_prompt_selection_falls_back_to_compact_all_events():
+    tokenizer = CharTokenizer()
+    messages_prefix = [{"role": "system", "content": "sys"}]
+    observation = SimpleNamespace(
+        command_output="frontend-abc CrashLoopBackOff " * 20,
+        cluster_status_summary="frontend unhealthy " * 60,
+        hint="Inspect the crashing deployment. " * 18,
+        steps_taken=2,
+        max_steps=15,
+    )
+    command_events = [
+        {
+            "command": "kubectl get pods -A",
+            "output": "frontend-abc CrashLoopBackOff " * 80,
+            "hint": "Look at recent logs. " * 16,
+        },
+        {
+            "command": "kubectl logs frontend-abc -n frontend",
+            "output": "Traceback: failed health check " * 70,
+            "hint": "Restart the deployment after fixing it. " * 14,
+        },
+    ]
+    variants = build_feedback_message_variants(command_events, observation)
+    counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
+    budget = counts[2]
+
+    selection = choose_user_message_variant(
+        tokenizer,
+        messages_prefix,
+        variants,
+        max_prompt_tokens=budget,
+    )
+
+    assert counts[0] > budget
+    assert counts[1] > budget
+    assert counts[2] <= budget
+    assert selection.variant_name == "compact_all_events"
+    assert selection.compression_stage == 2
+    assert selection.pre_compression_tokens == counts[0]
+
+
+def test_feedback_prompt_selection_falls_back_to_compact_latest_event():
+    tokenizer = CharTokenizer()
+    messages_prefix = [{"role": "system", "content": "sys"}]
+    observation = SimpleNamespace(
+        command_output="frontend-abc CrashLoopBackOff " * 16,
+        cluster_status_summary="frontend unhealthy " * 60,
+        hint="Inspect the crashing deployment. " * 18,
+        steps_taken=3,
+        max_steps=15,
+    )
+    command_events = [
+        {
+            "command": "kubectl get pods -A",
+            "output": "frontend-abc CrashLoopBackOff " * 120,
+            "hint": "Look at recent logs. " * 16,
+        },
+        {
+            "command": "kubectl logs frontend-abc -n frontend",
+            "output": "Traceback: failed health check " * 120,
+            "hint": "Restart the deployment after fixing it. " * 14,
+        },
+    ]
+    variants = build_feedback_message_variants(command_events, observation)
+    counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
+    budget = counts[3]
+
+    selection = choose_user_message_variant(
+        tokenizer,
+        messages_prefix,
+        variants,
+        max_prompt_tokens=budget,
+    )
+
+    assert counts[2] > budget
+    assert counts[3] <= budget
+    assert selection.variant_name == "compact_latest_event"
+    assert selection.compression_stage == 3
+    assert "kubectl logs frontend-abc -n frontend" in selection.messages[-1]["content"]
+    assert "kubectl get pods -A" not in selection.messages[-1]["content"]
+
+
+def test_invalid_output_prompt_selection_falls_back_to_compact_variant():
+    tokenizer = CharTokenizer()
+    messages_prefix = [{"role": "system", "content": "sys"}]
+    observation = SimpleNamespace(
+        command_output="frontend-abc CrashLoopBackOff " * 20,
+        cluster_status_summary="frontend unhealthy " * 60,
+        hint="You must emit exactly one kubectl command. " * 18,
+        steps_taken=1,
+        max_steps=15,
+    )
+    raw_text = "<think>diagnose slowly</think>\n" + ("explanation " * 140)
+    variants = build_invalid_output_message_variants(raw_text, observation)
+    counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
+    budget = counts[2]
+
+    selection = choose_user_message_variant(
+        tokenizer,
+        messages_prefix,
+        variants,
+        max_prompt_tokens=budget,
+    )
+
+    assert counts[0] > budget
+    assert counts[1] > budget
+    assert counts[2] <= budget
+    assert selection.variant_name == "compact_no_snapshot"
+    assert selection.compression_stage == 2
+    assert selection.pre_compression_tokens == counts[0]
+
+
+def test_invalid_output_prompt_selection_falls_back_to_terse_variant():
+    tokenizer = CharTokenizer()
+    messages_prefix = [{"role": "system", "content": "sys"}]
+    observation = SimpleNamespace(
+        command_output="frontend-abc CrashLoopBackOff " * 30,
+        cluster_status_summary="frontend unhealthy " * 60,
+        hint="You must emit exactly one kubectl command. " * 22,
+        steps_taken=2,
+        max_steps=15,
+    )
+    raw_text = "<think>diagnose slowly</think>\n" + ("explanation " * 260)
+    variants = build_invalid_output_message_variants(raw_text, observation)
+    counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
+    budget = counts[3]
+
+    selection = choose_user_message_variant(
+        tokenizer,
+        messages_prefix,
+        variants,
+        max_prompt_tokens=budget,
+    )
+
+    assert counts[2] > budget
+    assert counts[3] <= budget
+    assert selection.variant_name == "terse_no_snapshot"
+    assert selection.compression_stage == 3
 
 
 def test_rollout_once_inserts_env_feedback_between_turns(monkeypatch, tmp_path):
