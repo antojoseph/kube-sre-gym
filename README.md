@@ -214,3 +214,33 @@ kube-sre-gym/
     ├── test_worker_local_views.py   # Namespace isolation tests
     └── test_judge_verify_fallback.py # Judge fail-closed + prompt trimming tests
 ```
+
+
+## Known Issues & Caveats
+
+### Logprob context mismatch (prompt_ids fix)
+
+The OOM fix in rollout_once only keeps the first turn's prompt_ids instead of
+accumulating across all turns. This means during the backward pass, TRL computes
+current-policy logprobs with only the initial prompt as context, while the reference
+logprobs (from generation) were computed with the full per-turn context including
+observations and feedback.
+
+**Impact:** The importance ratio (new/ref logprobs) is biased for later turns in
+multi-turn episodes. GRPO's clipping (eps_clip) limits the damage. In practice,
+successful episodes (1-3 turns) are barely affected since the first turn's context
+is nearly complete. Failed episodes (15+ turns) have noisier gradients but receive
+strong negative reward regardless.
+
+**Why we accept this:** Without the fix, accumulated prompt_ids created 48K+ token
+sequences causing 14 GB logits tensors that OOM'd on 80 GB GPUs. The tradeoff
+(noisy gradients vs. training crash) is clear.
+
+### requests.Session thread safety
+
+With the vLLM lock removed in server mode, multiple episode threads share the
+VLLMClient's requests.Session concurrently. The requests library officially
+documents Session as not thread-safe. In practice, our usage (read-only config,
+independent POST requests) works without issues -- 16,000+ generations with zero
+errors observed. If intermittent HTTP errors appear, re-enable the lock by removing
+the contextlib.nullcontext() override in main().

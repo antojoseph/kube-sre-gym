@@ -658,15 +658,13 @@ def plot_rewards(csv_path: Path, out_path: Path = None):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    episodes, totals, diags, fixes = [], [], [], []
+    episodes, totals = [], []
     with open(csv_path) as f:
         reader = __import__("csv").reader(f)
         next(reader)  # skip header
         for row in reader:
             episodes.append(int(row[0]))
             totals.append(float(row[1]))
-            diags.append(float(row[2]))
-            fixes.append(float(row[3]))
 
     if not episodes:
         logger.warning("No episodes to plot")
@@ -792,7 +790,7 @@ def main() -> None:
         save_total_limit=3,  # keep last 3 checkpoints to save disk
         # DAPO-style improvements over vanilla GRPO:
         loss_type="dapo",  # asymmetric clipping + dynamic sampling
-        mask_truncated_completions=True,  # exclude token-capped episodes from loss
+        mask_truncated_completions=False,  # was True but masked ~all multi-turn episodes (no EOS at end)
         beta=0.01,  # lighter KL penalty — model needs to diverge from base
     )
 
