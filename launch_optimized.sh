@@ -37,7 +37,7 @@ source .venv/bin/activate
 tmux kill-session -t sre-opt 2>/dev/null || true
 tmux kill-server 2>/dev/null || true
 sleep 1
-pkill -9 -f "vllm\|uvicorn server.app\|train.py\|torchrun" 2>/dev/null || true
+pkill -9 -f "vllm\|uvicorn server.app\|train.py\|torchrun\|accelerate" 2>/dev/null || true
 sleep 3
 # Clear any orphaned GPU memory
 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | xargs -r kill -9 2>/dev/null || true
@@ -163,7 +163,7 @@ tmux new-window -t sre-opt -n "train" \
        --env-url http://localhost:${BASE_ENV_PORT} \
        --num-env-workers ${NUM_WORKERS} \
        --dataset-size 100 \
-       --num-generations 15 \
+       --num-generations 20 \
        --gradient-accumulation-steps 2 \
        --max-steps 200 \
        --vllm-mode server \
