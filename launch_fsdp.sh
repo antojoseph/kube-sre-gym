@@ -159,7 +159,6 @@ tmux new-window -t "${SESSION_NAME}" -n "train" \
        --max-prompt-tokens ${MAX_PROMPT_TOKENS} \
        --max-episode-tokens 12288 \
        --max-new-tokens 256 \
-       --max-turns 12 \
        --temperature 1.3 \
        --report-to ${REPORT_TO} \
        2>&1 | tee /tmp/train.log; exec bash"

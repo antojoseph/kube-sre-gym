@@ -108,6 +108,80 @@ class FakeEnv:
         raise AssertionError(f"Unexpected command: {action.command}")
 
 
+class ResetFailEnv:
+    def reset(self):
+        raise RuntimeError("synthetic reset failure")
+
+
+class TimeoutEnv:
+    def __init__(self):
+        self.commands: list[str] = []
+
+    def reset(self):
+        return SimpleNamespace(
+            observation=SimpleNamespace(
+                command_output="Incident still broken",
+                cluster_status_summary="frontend unhealthy",
+                hint="Try a fix.",
+                steps_taken=0,
+                max_steps=4,
+                termination_reason="",
+            ),
+            reward=0.0,
+            done=False,
+        )
+
+    def step(self, action):
+        self.commands.append(action.command)
+        return SimpleNamespace(
+            observation=SimpleNamespace(
+                command_output="Timeout -- incident remains unresolved.",
+                cluster_status_summary="frontend unhealthy",
+                hint="Timeout -- incident remains unresolved.",
+                steps_taken=4,
+                max_steps=4,
+                termination_reason="timeout",
+            ),
+            reward=-2.0,
+            done=True,
+        )
+
+
+class NeverDoneEnv:
+    def __init__(self, max_steps: int):
+        self.max_steps = max_steps
+        self.commands: list[str] = []
+
+    def reset(self):
+        return SimpleNamespace(
+            observation=SimpleNamespace(
+                command_output="Incident still broken",
+                cluster_status_summary="frontend unhealthy",
+                hint="Keep digging.",
+                steps_taken=0,
+                max_steps=self.max_steps,
+                termination_reason="",
+            ),
+            reward=0.0,
+            done=False,
+        )
+
+    def step(self, action):
+        self.commands.append(action.command)
+        return SimpleNamespace(
+            observation=SimpleNamespace(
+                command_output=f"still broken after {len(self.commands)}",
+                cluster_status_summary="frontend unhealthy",
+                hint="Keep investigating.",
+                steps_taken=len(self.commands),
+                max_steps=self.max_steps,
+                termination_reason="",
+            ),
+            reward=0.25,
+            done=False,
+        )
+
+
 def _variant_prompt_token_counts(tokenizer, messages_prefix, variants):
     counts = []
     for variant in variants:
@@ -410,6 +484,110 @@ def test_rollout_once_inserts_env_feedback_between_turns(monkeypatch, tmp_path):
     )
     assert len(rollout["completion_ids"]) == len(rollout["logprobs"]) == len(rollout["env_mask"])
     assert rollout["total_reward"] == pytest.approx(1.3)
+
+
+def test_rollout_once_returns_synthetic_reset_failed_episode(monkeypatch, tmp_path):
+    tokenizer = CharTokenizer()
+    env = ResetFailEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+
+    rollout = rollout_once(
+        trainer=trainer,
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=0,
+        max_prompt_tokens=4096,
+        max_episode_tokens=4096,
+        rollout_chat_template=None,
+    )
+
+    assert rollout["prompt_ids"] == []
+    assert rollout["completion_ids"] == []
+    assert rollout["env_mask"] == []
+    assert rollout["total_reward"] == pytest.approx(-2.0)
+    assert rollout["termination_reason"] == "reset_failed"
+    assert rollout["alignment_fallback_count"] == 0
+
+
+def test_rollout_once_keeps_env_timeout_reward(monkeypatch, tmp_path):
+    tokenizer = CharTokenizer()
+    env = TimeoutEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+    assistant_text = "kubectl get pods -A"
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        prompt_text = prompts[0]
+        completion_ids = tokenize_prompt(tokenizer, assistant_text)
+        return [{
+            "prompt_ids": tokenize_prompt(tokenizer, prompt_text),
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": assistant_text,
+        }]
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+
+    rollout = rollout_once(
+        trainer=trainer,
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=0,
+        max_prompt_tokens=4096,
+        max_episode_tokens=4096,
+        rollout_chat_template=None,
+    )
+
+    assert env.commands == ["kubectl get pods -A"]
+    assert rollout["total_reward"] == pytest.approx(-2.0)
+    assert rollout["termination_reason"] == "timeout"
+
+
+def test_rollout_once_uses_env_max_steps_when_max_turns_zero(monkeypatch, tmp_path):
+    tokenizer = CharTokenizer()
+    env = NeverDoneEnv(max_steps=3)
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+    assistant_turns = [
+        "kubectl get pods -A",
+        "kubectl describe pod web-abc -n frontend",
+        "kubectl logs web-abc -n frontend",
+    ]
+    rollout_calls: list[str] = []
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        prompt_text = prompts[0]
+        call_idx = len(rollout_calls)
+        rollout_calls.append(prompt_text)
+        text = assistant_turns[call_idx]
+        completion_ids = tokenize_prompt(tokenizer, text)
+        return [{
+            "prompt_ids": tokenize_prompt(tokenizer, prompt_text),
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": text,
+        }]
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+
+    rollout = rollout_once(
+        trainer=trainer,
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=0,
+        max_prompt_tokens=4096,
+        max_episode_tokens=4096,
+        rollout_chat_template=None,
+    )
+
+    assert env.commands == assistant_turns
+    assert rollout["termination_reason"] == "trainer_turn_cap"
+    assert rollout["total_reward"] == pytest.approx(-0.5)
 
 
 def test_rollout_once_uses_local_prompt_ids_when_vllm_prompt_ids_drift(monkeypatch, tmp_path, caplog):

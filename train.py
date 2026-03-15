@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 
 import argparse
+import json
 import logging
 import os
 import time
@@ -30,6 +31,8 @@ from threading import Lock
 # must be serialized to avoid vLLM scheduler KeyError race condition.
 _vllm_lock = Lock()
 _prompt_budget_log_lock = Lock()
+_alignment_fallback_sample_lock = Lock()
+_alignment_fallback_sample_written = False
 
 # Help PyTorch reuse fragmented GPU memory (critical for TRL+vLLM colocate on 80GB)
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -219,7 +222,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--env-url", default="http://localhost:8000", help="OpenEnv server base URL (worker 0)")
     parser.add_argument("--num-env-workers", type=int, default=1, help="Parallel env workers (each on consecutive ports)")
     parser.add_argument("--dataset-size", type=int, default=50, help="Number of training episodes")
-    parser.add_argument("--max-turns", type=int, default=12, help="Max commands per episode")
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=0,
+        help="Max commands per episode (0 follows observation.max_steps from the environment)",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=256, help="Max tokens per agent response")
     parser.add_argument("--max-episode-tokens", type=int, default=12288,
                         help="Hard cap for accumulated prompt+completion tokens in one episode")
@@ -388,6 +396,57 @@ def apply_chat_template(tokenizer, messages):
     return apply_chat_template_without_thinking(tokenizer, messages)
 
 
+def _append_jsonl_record(path: str | os.PathLike[str], record: dict[str, object]) -> None:
+    log_path = Path(path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def _write_agent_transcript(
+    *,
+    total_reward: float,
+    termination_reason: str,
+    result_done: bool,
+    conversation_history: list[dict],
+) -> None:
+    transcript_path = os.environ.get("AGENT_TRANSCRIPT_LOG", "agent_transcripts.jsonl")
+    agent_transcript = {
+        "total_reward": total_reward,
+        "num_steps": len(conversation_history),
+        "resolved": result_done and total_reward > 0,
+        "termination_reason": termination_reason,
+        "conversation": conversation_history,
+    }
+    _append_jsonl_record(transcript_path, agent_transcript)
+
+
+def _resolve_effective_max_turns(max_turns: int, observation) -> int:
+    env_max_steps = int(getattr(observation, "max_steps", 0) or 0)
+    if max_turns > 0:
+        return min(max_turns, env_max_steps) if env_max_steps > 0 else max_turns
+    if env_max_steps > 0:
+        return env_max_steps
+    return 1
+
+
+def _persist_alignment_fallback_sample(
+    *,
+    path: Path | None,
+    is_main_process: bool,
+    record: dict[str, object],
+) -> None:
+    global _alignment_fallback_sample_written
+    if path is None or not is_main_process:
+        return
+
+    with _alignment_fallback_sample_lock:
+        if _alignment_fallback_sample_written:
+            return
+        _append_jsonl_record(path, record)
+        _alignment_fallback_sample_written = True
+
+
 def _first_mismatch_index(expected: list[int], actual: list[int]) -> int | None:
     for idx, (expected_id, actual_id) in enumerate(zip(expected, actual)):
         if expected_id != actual_id:
@@ -551,14 +610,41 @@ def rollout_once(
     max_episode_tokens: int,
     rollout_chat_template: str | None = None,
     prompt_budget_event_counter: list[int] | None = None,
-) -> dict[str, list]:
+    alignment_fallback_log_path: Path | None = None,
+) -> dict[str, object]:
     """Run one full K8s incident episode with an append-only transcript."""
-    result = env.reset()
-    observation = result.observation
+    is_main_process = getattr(getattr(trainer, "accelerator", None), "is_main_process", True)
+    try:
+        result = env.reset()
+    except Exception as exc:
+        logger.warning("Episode reset failed: %s", exc)
+        total_reward = -2.0
+        termination_reason = "reset_failed"
+        try:
+            _write_agent_transcript(
+                total_reward=total_reward,
+                termination_reason=termination_reason,
+                result_done=False,
+                conversation_history=[],
+            )
+        except Exception as transcript_exc:
+            logger.warning("Failed to save agent transcript: %s", transcript_exc)
+        return {
+            "prompt_ids": [],
+            "completion_ids": [],
+            "logprobs": [],
+            "env_mask": [],
+            "total_reward": total_reward,
+            "termination_reason": termination_reason,
+            "alignment_fallback_count": 0,
+        }
 
+    observation = result.observation
+    effective_max_turns = _resolve_effective_max_turns(max_turns, observation)
     step_rewards: list[float] = []
     conversation_history: list[dict] = []
-    is_main_process = getattr(getattr(trainer, "accelerator", None), "is_main_process", True)
+    termination_reason: str | None = None
+    alignment_fallback_count = 0
     transcript = RolloutTranscript(messages=[{"role": "system", "content": system_prompt}])
     prompt_selection = choose_user_message_variant(
         tokenizer,
@@ -591,11 +677,15 @@ def rollout_once(
             "reward": -0.25,
             "feedback": "Cluster snapshot omitted but the prompt still did not fit.",
         })
+        termination_reason = "initial_prompt_budget"
     else:
         transcript.messages = prompt_selection.messages
 
-    for _turn in range(max_turns):
-        if result.done or prompt_selection.over_budget:
+    for _turn in range(effective_max_turns):
+        if result.done:
+            termination_reason = getattr(observation, "termination_reason", "") or "env_done"
+            break
+        if prompt_selection.over_budget:
             break
         if transcript.total_tokens >= max_episode_tokens:
             logger.info(
@@ -604,6 +694,7 @@ def rollout_once(
                 transcript.total_tokens,
                 max_episode_tokens,
             )
+            termination_reason = "episode_token_budget"
             break
 
         prompt_text = prompt_selection.prompt_text
@@ -703,6 +794,7 @@ def rollout_once(
                         assistant_text_for_history,
                         chat_template=rollout_chat_template,
                     )
+                alignment_fallback_count += 1
                 logger.warning(
                     "Turn %s assistant-history alignment failed (%s); "
                     "falling back to env-masked canonical assistant history "
@@ -713,6 +805,20 @@ def rollout_once(
                     len(assistant_text_for_history),
                     contains_end_think_tag,
                     starts_with_newline,
+                )
+                _persist_alignment_fallback_sample(
+                    path=alignment_fallback_log_path,
+                    is_main_process=is_main_process,
+                    record={
+                        "turn": _turn + 1,
+                        "error": str(exc),
+                        "assistant_text": assistant_text,
+                        "assistant_text_for_history": assistant_text_for_history,
+                        "raw_completion_tokens": len(completion_ids),
+                        "assistant_history_tokens": len(assistant_history_ids),
+                        "contains_end_think_tag": contains_end_think_tag,
+                        "starts_with_newline": starts_with_newline,
+                    },
                 )
                 assistant_text = assistant_text_for_history
                 assistant_prefix_ids = assistant_history_ids
@@ -768,8 +874,12 @@ def rollout_once(
                 "feedback": "Invalid output — expected kubectl/diagnose:/fix: command.",
             })
 
-            if _turn + 1 >= max_turns or transcript.total_tokens >= max_episode_tokens:
-                continue
+            if transcript.total_tokens >= max_episode_tokens:
+                termination_reason = "episode_token_budget"
+                break
+            if _turn + 1 >= effective_max_turns:
+                termination_reason = "trainer_turn_cap"
+                break
 
             prompt_selection = choose_user_message_variant(
                 tokenizer,
@@ -801,6 +911,7 @@ def rollout_once(
                     "reward": -0.25,
                     "feedback": "Most recent feedback did not fit within the prompt budget.",
                 })
+                termination_reason = "invalid_output_prompt_budget"
                 break
 
             transcript.messages = prompt_selection.messages
@@ -850,8 +961,15 @@ def rollout_once(
                 })
                 break
 
-        if result.done or _turn + 1 >= max_turns or transcript.total_tokens >= max_episode_tokens:
-            continue
+        if result.done:
+            termination_reason = getattr(observation, "termination_reason", "") or "env_done"
+            break
+        if transcript.total_tokens >= max_episode_tokens:
+            termination_reason = "episode_token_budget"
+            break
+        if _turn + 1 >= effective_max_turns:
+            termination_reason = "trainer_turn_cap"
+            break
 
         prompt_selection = choose_user_message_variant(
             tokenizer,
@@ -883,35 +1001,38 @@ def rollout_once(
                 "reward": -0.25,
                 "feedback": "Most recent feedback did not fit within the prompt budget.",
             })
+            termination_reason = "environment_feedback_prompt_budget"
             break
 
         transcript.messages = prompt_selection.messages
 
     # Aggregate rewards
-    total_reward = sum(step_rewards) if step_rewards else -1.0
+    accumulated_total = sum(step_rewards) if step_rewards else -1.0
+    if termination_reason is None:
+        if getattr(result, "done", False):
+            termination_reason = getattr(observation, "termination_reason", "") or "env_done"
+        elif prompt_selection.over_budget:
+            termination_reason = "initial_prompt_budget"
+        elif transcript.total_tokens >= max_episode_tokens:
+            termination_reason = "episode_token_budget"
+        else:
+            termination_reason = "trainer_turn_cap"
 
-    # Fallback: if episode didn't complete (rollout ran out of turns before
-    # env timeout fired), force a negative reward. Without this, ABANDONED
-    # episodes accumulate positive diagnostic rewards and GRPO learns to
-    # diagnose forever instead of fixing.
-    if not getattr(result, 'done', False):
-        total_reward = -2.0
+    if termination_reason == "trainer_turn_cap":
+        total_reward = min(accumulated_total, -0.5)
+    else:
+        total_reward = accumulated_total
 
     # Save detailed agent transcript for eval/SFT
     try:
-        import json
-        transcript_path = os.environ.get("AGENT_TRANSCRIPT_LOG", "agent_transcripts.jsonl")
-        initial_obs = getattr(observation, "command_output", "") or ""
-        agent_transcript = {
-            "total_reward": total_reward,
-            "num_steps": len(conversation_history),
-            "resolved": result.done and total_reward > 0,
-            "conversation": conversation_history,
-        }
-        with open(transcript_path, "a") as f:
-            f.write(json.dumps(agent_transcript) + "\n")
-    except Exception as e:
-        logger.warning(f"Failed to save agent transcript: {e}")
+        _write_agent_transcript(
+            total_reward=total_reward,
+            termination_reason=termination_reason,
+            result_done=result.done,
+            conversation_history=conversation_history,
+        )
+    except Exception as exc:
+        logger.warning("Failed to save agent transcript: %s", exc)
 
     return {
         "prompt_ids": transcript.prompt_ids,
@@ -919,6 +1040,8 @@ def rollout_once(
         "logprobs": transcript.logprobs,
         "env_mask": transcript.env_mask,
         "total_reward": total_reward,
+        "termination_reason": termination_reason,
+        "alignment_fallback_count": alignment_fallback_count,
     }
 
 
@@ -1123,7 +1246,10 @@ def main() -> None:
         logger.info("vLLM lock disabled (server mode)")
     logger.info(f"Prompt budget:  {args.max_prompt_tokens} tokens")
     logger.info(f"Episode budget: {args.max_episode_tokens} tokens")
-    logger.info(f"Max turns:      {args.max_turns}")
+    if args.max_turns > 0:
+        logger.info("Max turns:      %s", args.max_turns)
+    else:
+        logger.info("Max turns:      env-controlled")
     if args.enable_early_stop:
         logger.info(
             "Stop policy:    mastery early stop enabled (threshold=%s%%, window=%s, safety cap=%s steps)",
@@ -1243,14 +1369,17 @@ def main() -> None:
             writer.writerow(["episode", "total_reward", "timestamp"])
     distributed_state.wait_for_everyone()
 
-    def _log_episodes(local_rewards: list[float]):
-        global_rewards = list(gather_object(local_rewards))
-        if not global_rewards:
+    def _log_episodes(local_episode_metrics: list[dict[str, object]]):
+        global_episode_metrics = list(gather_object(local_episode_metrics))
+        if not global_episode_metrics:
             return
 
         pending_rows = []
         pending_metrics = []
-        for total_r in global_rewards:
+        for episode_metric in global_episode_metrics:
+            total_r = float(episode_metric["total_reward"])
+            termination_reason = str(episode_metric.get("termination_reason", "unknown"))
+            alignment_fallback_count = int(episode_metric.get("alignment_fallback_count", 0))
             all_rewards.append(total_r)
             reward_sum[0] += total_r
             best_reward[0] = max(best_reward[0], total_r)
@@ -1271,6 +1400,8 @@ def main() -> None:
                 "mean_all": mean_all,
                 "mean_10": mean_10,
                 "best": best_reward[0],
+                "termination_reason": termination_reason,
+                "alignment_fallback_count": alignment_fallback_count,
             })
 
         if not is_main_process:
@@ -1282,12 +1413,14 @@ def main() -> None:
 
         for metric in pending_metrics:
             logger.info(
-                "Episode %s: reward=%.2f | mean=%.2f, mean(10)=%.2f, best=%.2f",
+                "Episode %s: reward=%.2f | mean=%.2f, mean(10)=%.2f, best=%.2f | termination=%s | alignment_fallbacks=%s",
                 metric["episode"],
                 metric["total_reward"],
                 metric["mean_all"],
                 metric["mean_10"],
                 metric["best"],
+                metric["termination_reason"],
+                metric["alignment_fallback_count"],
             )
 
         # Log per-episode metrics to W&B for real-time visibility.
@@ -1302,6 +1435,9 @@ def main() -> None:
                         "episode/mean_reward": metric["mean_all"],
                         "episode/mean_reward_10": metric["mean_10"],
                         "episode/resolved": 1.0 if metric["total_reward"] > 0 else 0.0,
+                        "rollout/termination_reason": metric["termination_reason"],
+                        "rollout/reset_failed": 1.0 if metric["termination_reason"] == "reset_failed" else 0.0,
+                        "alignment/fallback_count": metric["alignment_fallback_count"],
                     })
         except Exception:
             pass
@@ -1323,6 +1459,7 @@ def main() -> None:
                 max_episode_tokens=args.max_episode_tokens,
                 rollout_chat_template=rollout_chat_template,
                 prompt_budget_event_counter=prompt_budget_event_counter,
+                alignment_fallback_log_path=output_dir / "assistant_alignment_fallbacks.jsonl",
             )
 
         # Parallel episodes across env workers, in batches of num_workers.
@@ -1344,13 +1481,19 @@ def main() -> None:
         episode_logprobs: list[list[float]] = []
         episode_env_masks: list[list[int]] = []
         total_rewards: list[float] = []
+        episode_metrics: list[dict[str, object]] = []
         for episode in episodes:
             episode_prompt_ids.append(episode["prompt_ids"])
             episode_completion_ids.append(episode["completion_ids"])
             episode_logprobs.append(episode["logprobs"])
             episode_env_masks.append(episode["env_mask"])
             total_rewards.append(episode["total_reward"])
-        _log_episodes(total_rewards)
+            episode_metrics.append({
+                "total_reward": episode["total_reward"],
+                "termination_reason": episode.get("termination_reason", "unknown"),
+                "alignment_fallback_count": episode.get("alignment_fallback_count", 0),
+            })
+        _log_episodes(episode_metrics)
 
         # Free cached GPU memory before backward pass to reduce OOM risk.
         # Rollouts allocate temporary tensors that PyTorch caches but doesn't need.
@@ -1402,6 +1545,8 @@ def main() -> None:
                 wandb.define_metric("episode/*", step_metric="episode/number")
                 wandb.define_metric("prompt_budget/event")
                 wandb.define_metric("prompt_budget/*", step_metric="prompt_budget/event")
+                wandb.define_metric("rollout/*", step_metric="episode/number")
+                wandb.define_metric("alignment/*", step_metric="episode/number")
         except Exception:
             pass
 

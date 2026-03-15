@@ -91,6 +91,14 @@ def test_parse_args_defaults_max_steps_to_8000(monkeypatch):
     assert args.max_steps == 8000
 
 
+def test_parse_args_defaults_max_turns_to_env_control(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["train.py"])
+
+    args = parse_args()
+
+    assert args.max_turns == 0
+
+
 def test_parse_args_disables_early_stop_by_default(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["train.py"])
 

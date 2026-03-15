@@ -9,6 +9,7 @@ import os
 import logging
 import subprocess
 import time
+from dataclasses import dataclass
 
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
@@ -18,6 +19,13 @@ from .k8s_commands import CommandHandler, _pod_status
 from .k8s_injectors import FailureInjector
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ResetResult:
+    success: bool
+    unhealthy_pods: list[str]
+    poll_count: int
 
 
 def _load_token_auth(endpoint: str, ca_cert_b64: str, token: str):
@@ -203,7 +211,67 @@ class K8sBackend:
         """Inject a real failure into the GKE cluster."""
         return self.injector.inject(failure_type, params)
 
-    def reset(self):
+    def _collect_reset_health(self, reset_namespaces: list[str]) -> dict:
+        health = {}
+        for ns in reset_namespaces:
+            try:
+                pods = self.v1.list_namespaced_pod(ns)
+            except ApiException:
+                health[ns] = {}
+                continue
+
+            namespace_health = {}
+            for pod in pods.items:
+                ready = all(
+                    cs.ready for cs in (pod.status.container_statuses or [])
+                ) if pod.status.container_statuses else False
+                namespace_health[pod.metadata.name] = {
+                    "status": _pod_status(pod),
+                    "ready": ready,
+                }
+            health[ns] = namespace_health
+        return health
+
+    def _find_reset_unhealthy_pods(self, reset_namespaces: list[str], health: dict) -> list[str]:
+        unhealthy = []
+        for ns in reset_namespaces:
+            pods = health.get(ns, {})
+            healthy_pod_count = 0
+            for pod_name, info in pods.items():
+                status = info["status"]
+                ready = info["ready"]
+                if status == "Completed":
+                    healthy_pod_count += 1
+                    continue
+                if status == "Running" and ready:
+                    healthy_pod_count += 1
+                    continue
+                if status == "Terminating":
+                    continue
+                detail = "Running/NotReady" if status == "Running" else status
+                unhealthy.append(f"{ns}/{pod_name}={detail}")
+
+            expected_pods = sum(spec["replicas"] for spec in HEALTHY_STATE.get(ns, {}).values())
+            if healthy_pod_count < expected_pods:
+                unhealthy.append(f"{ns}/<ready-pods>={healthy_pod_count}/{expected_pods}")
+        return unhealthy
+
+    def _wait_for_reset_readiness(self, reset_namespaces: list[str]) -> ResetResult:
+        unhealthy: list[str] = []
+        for poll in range(RESET_MAX_POLLS):
+            health = self._collect_reset_health(reset_namespaces)
+            unhealthy = self._find_reset_unhealthy_pods(reset_namespaces, health)
+            if not unhealthy:
+                logger.info("Cluster reset complete — all pods healthy (poll %s)", poll + 1)
+                return ResetResult(success=True, unhealthy_pods=[], poll_count=poll + 1)
+            if poll % 5 == 4:
+                logger.info("Reset poll %s: waiting on %s", poll + 1, unhealthy[:3])
+            time.sleep(RESET_POLL_INTERVAL)
+
+        logger.warning("Cluster reset timed out — unhealthy: %s", unhealthy[:5])
+        return ResetResult(success=False, unhealthy_pods=unhealthy, poll_count=RESET_MAX_POLLS)
+
+    def reset(self) -> ResetResult:
         """Reset cluster to healthy state.
 
         Uses HEALTHY_STATE to patch deployments back to known-good config via K8s API.
@@ -331,33 +399,8 @@ class K8sBackend:
             subprocess.run(["kubectl", "apply", "-R", "-f", base_dir],
                            capture_output=True, timeout=60)
 
-        # Wait for pods to stabilize (only check namespaces we actually reset)
         reset_namespaces = list(HEALTHY_STATE.keys())
-        for poll in range(RESET_MAX_POLLS):
-            health = {}
-            for ns in reset_namespaces:
-                try:
-                    pods = self.v1.list_namespaced_pod(ns)
-                    health[ns] = {
-                        p.metadata.name: _pod_status(p)
-                        for p in pods.items
-                    }
-                except ApiException:
-                    health[ns] = {}
-
-            unhealthy = [
-                f"{ns}/{pod}={status}"
-                for ns, pods in health.items()
-                for pod, status in pods.items()
-                if status not in ("Running", "Completed", "Terminating")
-            ]
-            if not unhealthy:
-                logger.info(f"Cluster reset complete — all pods healthy (poll {poll + 1})")
-                return
-            if poll % 5 == 4:
-                logger.info(f"Reset poll {poll + 1}: waiting on {unhealthy[:3]}")
-            time.sleep(RESET_POLL_INTERVAL)
-        logger.warning(f"Cluster reset timed out — unhealthy: {unhealthy[:5]}")
+        return self._wait_for_reset_readiness(reset_namespaces)
 
     def check_health(self) -> dict:
         """Return {namespace: {pod_name: status}} for all app namespaces."""

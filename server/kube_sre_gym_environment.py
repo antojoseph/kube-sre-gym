@@ -32,6 +32,10 @@ from .adversarial_designer import AdversarialDesigner
 logger = logging.getLogger(__name__)
 
 
+class ResetFailedError(RuntimeError):
+    """Raised when the backend cannot restore a healthy base cluster."""
+
+
 class KubeSreGymEnvironment(Environment):
     """
     K8s SRE OpenEnv Environment — agent diagnoses and fixes real GKE incidents.
@@ -110,8 +114,7 @@ class KubeSreGymEnvironment(Environment):
                         f"difficulty={self.curriculum.get_difficulty():.2f} ===")
 
         # Step 1: Deploy clean healthy cluster (base manifests only)
-        self.backend.reset()
-        logger.info("Cluster reset complete")
+        self._reset_cluster()
 
         skill_profile = self.curriculum.get_skill_profile()
         difficulty = self.curriculum.get_difficulty()
@@ -186,6 +189,33 @@ class KubeSreGymEnvironment(Environment):
             hint="Start by checking pod status in the affected namespace." if persona == "junior" else "",
             done=False,
             reward=0.0,
+            termination_reason="",
+        )
+
+    def _reset_cluster(self):
+        last_result = None
+        for attempt in range(2):
+            last_result = self.backend.reset()
+            if last_result.success:
+                logger.info(
+                    "Cluster reset complete (attempt=%s poll_count=%s)",
+                    attempt + 1,
+                    last_result.poll_count,
+                )
+                return last_result
+
+            logger.warning(
+                "Cluster reset attempt %s timed out after %s polls — unhealthy: %s",
+                attempt + 1,
+                last_result.poll_count,
+                last_result.unhealthy_pods[:5],
+            )
+            if attempt == 0:
+                logger.info("Retrying cluster reset once before starting a new episode")
+
+        unhealthy_preview = last_result.unhealthy_pods[:5] if last_result else []
+        raise ResetFailedError(
+            f"Cluster reset failed after 2 attempts; unhealthy={unhealthy_preview}"
         )
 
     def _build_cluster_summary(self, include_events: bool) -> str:
@@ -311,6 +341,7 @@ class KubeSreGymEnvironment(Environment):
             logger.info(f"    -> output: {output[:120].replace(chr(10), ' ')}")
 
         done = False
+        termination_reason = ""
 
         if is_fix:
             # Wait for rollout to progress (set/rollout/patch are async)
@@ -389,6 +420,7 @@ class KubeSreGymEnvironment(Environment):
                 )
                 if judge_resolved:
                     done = True
+                    termination_reason = "resolved"
                     difficulty = self.curriculum.get_difficulty()
                     base_bonus = 1.0 + difficulty * 2.0
                     efficiency = base_bonus + 2.0 * (1.0 - self._step_count / self.max_steps)
@@ -401,6 +433,7 @@ class KubeSreGymEnvironment(Environment):
 
         if self._step_count >= self.max_steps:
             done = True
+            termination_reason = "timeout"
             # Wipe out accumulated per-step rewards — failed episode should be net negative.
             # This ensures GRPO gets a clear negative signal for unresolved incidents.
             raw_sum = sum(h["reward"] for h in self.history) + reward
@@ -443,6 +476,8 @@ class KubeSreGymEnvironment(Environment):
 
             # Save step count before zeroing (for transcript)
             episode_steps = self._step_count
+            if not termination_reason:
+                termination_reason = "resolved" if resolved else "timeout"
 
             # Mark episode as complete so _do_reset() doesn't double-log as ABANDONED
             self._step_count = 0
@@ -483,11 +518,12 @@ class KubeSreGymEnvironment(Environment):
             command_output=output,
             cluster_status_summary=cluster_summary,
             active_alerts=[self.scenario.alert_message] if not done else [],
-            steps_taken=self._step_count,
+            steps_taken=episode_steps if done else self._step_count,
             max_steps=self.max_steps,
             hint=feedback if persona != "principal" else "",
             done=done,
             reward=reward,
+            termination_reason=termination_reason,
         )
 
     @property

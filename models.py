@@ -23,6 +23,7 @@ class KubeSreGymObservation(Observation):
     steps_taken: int = Field(default=0, ge=0, description="Steps taken this episode")
     max_steps: int = Field(default=15, description="Max steps per episode")
     hint: str = Field(default="", description="Hint for junior persona")
+    termination_reason: str = Field(default="", description="Why the episode ended, if applicable")
 
 
 class KubeSreGymState(State):
