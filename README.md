@@ -186,6 +186,8 @@ The key insight: **server mode was the problem, not FSDP.** Colocate mode puts v
 
 ## Known Caveats
 
+Current live-run notes are tracked in `docs/live-run-2026-03-15.md`.
+
 ### Logprob context mismatch (prompt_ids fix)
 
 The OOM fix only keeps the first turn's prompt_ids. During backward pass, TRL computes current-policy logprobs with only the initial prompt as context, while reference logprobs had full per-turn context. The importance ratio is biased for later turns, but GRPO clipping limits damage. Successful episodes (1-3 turns) are barely affected.

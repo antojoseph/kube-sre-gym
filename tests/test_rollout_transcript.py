@@ -179,9 +179,11 @@ def test_feedback_prompt_selection_keeps_full_variant_when_it_fits():
         max_prompt_tokens=4096,
     )
 
-    assert selection.variant_name == "full_with_snapshot"
+    assert selection.variant_name == "full_no_snapshot"
     assert selection.compression_stage == 0
-    assert selection.cluster_status_included is True
+    assert selection.cluster_status_included is False
+    assert "CURRENT CLUSTER STATUS" not in selection.messages[-1]["content"]
+    assert "$ kubectl get pods -A" not in selection.messages[-1]["content"]
 
 
 def test_feedback_prompt_selection_falls_back_to_compact_all_events():
@@ -208,7 +210,7 @@ def test_feedback_prompt_selection_falls_back_to_compact_all_events():
     ]
     variants = build_feedback_message_variants(command_events, observation)
     counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
-    budget = counts[2]
+    budget = counts[1]
 
     selection = choose_user_message_variant(
         tokenizer,
@@ -218,10 +220,9 @@ def test_feedback_prompt_selection_falls_back_to_compact_all_events():
     )
 
     assert counts[0] > budget
-    assert counts[1] > budget
-    assert counts[2] <= budget
+    assert counts[1] <= budget
     assert selection.variant_name == "compact_all_events"
-    assert selection.compression_stage == 2
+    assert selection.compression_stage == 1
     assert selection.pre_compression_tokens == counts[0]
 
 
@@ -249,7 +250,7 @@ def test_feedback_prompt_selection_falls_back_to_compact_latest_event():
     ]
     variants = build_feedback_message_variants(command_events, observation)
     counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
-    budget = counts[3]
+    budget = counts[2]
 
     selection = choose_user_message_variant(
         tokenizer,
@@ -258,12 +259,13 @@ def test_feedback_prompt_selection_falls_back_to_compact_latest_event():
         max_prompt_tokens=budget,
     )
 
-    assert counts[2] > budget
-    assert counts[3] <= budget
+    assert counts[1] > budget
+    assert counts[2] <= budget
     assert selection.variant_name == "compact_latest_event"
-    assert selection.compression_stage == 3
-    assert "kubectl logs frontend-abc -n frontend" in selection.messages[-1]["content"]
-    assert "kubectl get pods -A" not in selection.messages[-1]["content"]
+    assert selection.compression_stage == 2
+    assert "Traceback: failed health check" in selection.messages[-1]["content"]
+    assert "frontend-abc CrashLoopBackOff" not in selection.messages[-1]["content"]
+    assert "$ kubectl logs frontend-abc -n frontend" not in selection.messages[-1]["content"]
 
 
 def test_invalid_output_prompt_selection_falls_back_to_compact_variant():
@@ -279,7 +281,7 @@ def test_invalid_output_prompt_selection_falls_back_to_compact_variant():
     raw_text = "<think>diagnose slowly</think>\n" + ("explanation " * 140)
     variants = build_invalid_output_message_variants(raw_text, observation)
     counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
-    budget = counts[2]
+    budget = counts[1]
 
     selection = choose_user_message_variant(
         tokenizer,
@@ -289,10 +291,9 @@ def test_invalid_output_prompt_selection_falls_back_to_compact_variant():
     )
 
     assert counts[0] > budget
-    assert counts[1] > budget
-    assert counts[2] <= budget
+    assert counts[1] <= budget
     assert selection.variant_name == "compact_no_snapshot"
-    assert selection.compression_stage == 2
+    assert selection.compression_stage == 1
     assert selection.pre_compression_tokens == counts[0]
 
 
@@ -309,7 +310,7 @@ def test_invalid_output_prompt_selection_falls_back_to_terse_variant():
     raw_text = "<think>diagnose slowly</think>\n" + ("explanation " * 260)
     variants = build_invalid_output_message_variants(raw_text, observation)
     counts = _variant_prompt_token_counts(tokenizer, messages_prefix, variants)
-    budget = counts[3]
+    budget = counts[2]
 
     selection = choose_user_message_variant(
         tokenizer,
@@ -318,10 +319,10 @@ def test_invalid_output_prompt_selection_falls_back_to_terse_variant():
         max_prompt_tokens=budget,
     )
 
-    assert counts[2] > budget
-    assert counts[3] <= budget
+    assert counts[1] > budget
+    assert counts[2] <= budget
     assert selection.variant_name == "terse_no_snapshot"
-    assert selection.compression_stage == 3
+    assert selection.compression_stage == 2
 
 
 def test_rollout_once_inserts_env_feedback_between_turns(monkeypatch, tmp_path):

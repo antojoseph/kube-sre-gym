@@ -15,7 +15,8 @@ set -euo pipefail
 
 NUM_WORKERS=${1:-16}
 SESSION_NAME=${SESSION_NAME:-sre-opt}
-MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-2816}
+MAX_STEPS=${MAX_STEPS:-8000}
+MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-7680}
 
 # Restart from base Qwen unless a checkpoint is set explicitly.
 # The dead FSDP rollout should not be used as a warmstart.
@@ -39,6 +40,7 @@ echo "  Train+Gen: GPUs 0-5 (FSDP2, colocate vLLM)"
 echo "  Judge: ${JUDGE_MODEL} (GPUs 6-7, TP=2)"
 echo "  Model: ${MODEL_ID}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
+echo "  Step cap: ${MAX_STEPS}"
 echo "  Prompt budget: ${MAX_PROMPT_TOKENS}"
 echo "=========================================="
 
@@ -151,7 +153,7 @@ tmux new-window -t "${SESSION_NAME}" -n "train" \
        --dataset-size 100 \
        --num-generations 24 \
        --gradient-accumulation-steps 2 \
-       --max-steps 200 \
+       --max-steps ${MAX_STEPS} \
        --vllm-mode colocate \
        --vllm-gpu-memory-utilization 0.35 \
        --max-prompt-tokens ${MAX_PROMPT_TOKENS} \

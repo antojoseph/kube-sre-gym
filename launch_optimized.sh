@@ -17,7 +17,8 @@ NUM_WORKERS=${1:-16}
 MODEL_ID="Qwen/Qwen3-8B"
 JUDGE_MODEL="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
 JUDGE_MAX_MODEL_LEN=${JUDGE_MAX_MODEL_LEN:-8192}
-MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-2816}
+MAX_STEPS=${MAX_STEPS:-8000}
+MAX_PROMPT_TOKENS=${MAX_PROMPT_TOKENS:-7680}
 AGENT_PORT=8000
 JUDGE_PORT=8002
 BASE_ENV_PORT=8010
@@ -29,6 +30,7 @@ echo "  Train: GPUs 0-4 (5-GPU DDP, BF16 LoRA)"
 echo "  Judge: ${JUDGE_MODEL} (GPUs 5-6, TP=2)"
 echo "  Judge context: ${JUDGE_MAX_MODEL_LEN}"
 echo "  Workers: ${NUM_WORKERS} parallel envs"
+echo "  Step cap: ${MAX_STEPS}"
 echo "  Prompt budget: ${MAX_PROMPT_TOKENS}"
 echo "=========================================="
 
@@ -167,7 +169,7 @@ tmux new-window -t sre-opt -n "train" \
        --dataset-size 100 \
        --num-generations 20 \
        --gradient-accumulation-steps 2 \
-       --max-steps 200 \
+       --max-steps ${MAX_STEPS} \
        --vllm-mode server \
        --vllm-server-url http://localhost:${AGENT_PORT} \
        --vllm-server-timeout 60 \

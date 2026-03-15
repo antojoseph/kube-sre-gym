@@ -368,6 +368,18 @@ def build_assistant_history_alignment(
     candidate_ids = list(completion_ids)
     candidate_logprobs = list(logprobs)
     trimmed_token_ids: list[int] = []
+    special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
+    if special_ids:
+        filtered_ids: list[int] = []
+        filtered_logprobs: list[float] = []
+        for token_id, logprob in zip(candidate_ids, candidate_logprobs, strict=True):
+            if token_id in special_ids:
+                trimmed_token_ids.append(token_id)
+                continue
+            filtered_ids.append(token_id)
+            filtered_logprobs.append(logprob)
+        candidate_ids = filtered_ids
+        candidate_logprobs = filtered_logprobs
     trim_token_ids = {
         token_id
         for token_id in (
@@ -493,7 +505,8 @@ def build_feedback_message(
     for idx, event in enumerate(command_events):
         if idx > 0:
             lines.append("")
-        lines.append(f"$ {event['command']}")
+        if len(command_events) > 1:
+            lines.append(f"EVENT {idx + 1}:")
 
         output = _truncate_text(event.get("output", "") or "", command_output_chars)
         if output:
@@ -523,43 +536,22 @@ def build_feedback_message_variants(
     cluster_status_chars: int = DEFAULT_CLUSTER_STATUS_CHARS,
     hint_chars: int = DEFAULT_HINT_CHARS,
 ) -> list[UserMessageVariant]:
-    cluster_status = _truncate_text(getattr(observation, "cluster_status_summary", "") or "", cluster_status_chars)
-    has_cluster_status = bool(cluster_status)
     latest_command_events = command_events[-1:] if command_events else command_events
     variants = [
         UserMessageVariant(
             content=build_feedback_message(
                 command_events,
                 observation,
-                include_cluster_status=True,
+                include_cluster_status=False,
                 command_output_chars=command_output_chars,
                 cluster_status_chars=cluster_status_chars,
                 hint_chars=hint_chars,
             ),
-            cluster_status_included=has_cluster_status,
-            snapshot_chars=len(cluster_status) if has_cluster_status else 0,
-            variant_name="full_with_snapshot",
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="full_no_snapshot",
             compression_stage=0,
-        )
-    ]
-    if has_cluster_status:
-        variants.append(
-            UserMessageVariant(
-                content=build_feedback_message(
-                    command_events,
-                    observation,
-                    include_cluster_status=False,
-                    command_output_chars=command_output_chars,
-                    cluster_status_chars=cluster_status_chars,
-                    hint_chars=hint_chars,
-                ),
-                cluster_status_included=False,
-                snapshot_chars=0,
-                variant_name="full_no_snapshot",
-                compression_stage=1,
-            )
-        )
-    variants.extend([
+        ),
         UserMessageVariant(
             content=build_feedback_message(
                 command_events,
@@ -572,7 +564,7 @@ def build_feedback_message_variants(
             cluster_status_included=False,
             snapshot_chars=0,
             variant_name="compact_all_events",
-            compression_stage=2,
+            compression_stage=1,
         ),
         UserMessageVariant(
             content=build_feedback_message(
@@ -586,7 +578,7 @@ def build_feedback_message_variants(
             cluster_status_included=False,
             snapshot_chars=0,
             variant_name="compact_latest_event",
-            compression_stage=3,
+            compression_stage=2,
         ),
         UserMessageVariant(
             content=build_feedback_message(
@@ -600,9 +592,9 @@ def build_feedback_message_variants(
             cluster_status_included=False,
             snapshot_chars=0,
             variant_name="terse_latest_event",
-            compression_stage=4,
+            compression_stage=3,
         ),
-    ])
+    ]
     return variants
 
 
@@ -615,9 +607,6 @@ def build_invalid_output_message_variants(
     cluster_status_chars: int = DEFAULT_CLUSTER_STATUS_CHARS,
     hint_chars: int = DEFAULT_HINT_CHARS,
 ) -> list[UserMessageVariant]:
-    cluster_status = _truncate_text(getattr(observation, "cluster_status_summary", "") or "", cluster_status_chars)
-    has_cluster_status = bool(cluster_status)
-
     def _build(
         include_cluster_status: bool,
         *,
@@ -642,32 +631,17 @@ def build_invalid_output_message_variants(
     variants = [
         UserMessageVariant(
             content=_build(
-                True,
+                False,
                 invalid_output_chars=invalid_output_chars,
                 command_output_chars=command_output_chars,
                 hint_chars=hint_chars,
             ),
-            cluster_status_included=has_cluster_status,
-            snapshot_chars=len(cluster_status) if has_cluster_status else 0,
-            variant_name="full_with_snapshot",
+            cluster_status_included=False,
+            snapshot_chars=0,
+            variant_name="full_no_snapshot",
             compression_stage=0,
         )
     ]
-    if has_cluster_status:
-        variants.append(
-            UserMessageVariant(
-                content=_build(
-                    False,
-                    invalid_output_chars=invalid_output_chars,
-                    command_output_chars=command_output_chars,
-                    hint_chars=hint_chars,
-                ),
-                cluster_status_included=False,
-                snapshot_chars=0,
-                variant_name="full_no_snapshot",
-                compression_stage=1,
-            )
-        )
     variants.extend([
         UserMessageVariant(
             content=_build(
@@ -679,7 +653,7 @@ def build_invalid_output_message_variants(
             cluster_status_included=False,
             snapshot_chars=0,
             variant_name="compact_no_snapshot",
-            compression_stage=2,
+            compression_stage=1,
         ),
         UserMessageVariant(
             content=_build(
@@ -691,7 +665,7 @@ def build_invalid_output_message_variants(
             cluster_status_included=False,
             snapshot_chars=0,
             variant_name="terse_no_snapshot",
-            compression_stage=3,
+            compression_stage=2,
         ),
     ])
     return variants

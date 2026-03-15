@@ -227,12 +227,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
     parser.add_argument("--num-epochs", type=int, default=1)
-    parser.add_argument("--max-steps", type=int, default=200, help="Max GRPO training steps (early stopping may terminate sooner)")
-    parser.add_argument("--early-stop-threshold", type=float, default=0.75, help="Resolution rate to trigger early stopping (0.0 to disable)")
-    parser.add_argument("--early-stop-window", type=int, default=50, help="Episode window for early stopping check")
+    parser.add_argument("--max-steps", type=int, default=8000,
+                        help="Safety cap for GRPO training steps in manual-stop mode")
+    parser.add_argument("--enable-early-stop", action="store_true",
+                        help="Enable mastery-based early stopping before the safety cap")
+    parser.add_argument("--early-stop-threshold", type=float, default=0.75,
+                        help="Resolution rate to trigger early stopping when --enable-early-stop is set")
+    parser.add_argument("--early-stop-window", type=int, default=50,
+                        help="Episode window for early stopping when --enable-early-stop is set")
     parser.add_argument("--save-steps", type=int, default=10)
     parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--push-to-hub", action="store_true", help="Push model to HF Hub after training")
+    parser.add_argument(
+        "--push-to-hub",
+        action="store_true",
+        help="Push model to HF Hub after training (unsupported in FSDP2 checkpoint-only mode)",
+    )
     parser.add_argument("--hub-repo", default=None, help="HF Hub repo, e.g. your-name/k8s-sre-agent")
     parser.add_argument(
         "--vllm-mode", choices=("colocate", "server"), default="colocate",
@@ -241,7 +250,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vllm-server-url", default="http://localhost:8001", help="vLLM server URL (server mode)")
     parser.add_argument("--vllm-server-timeout", type=float, default=60.0, help="Seconds to wait for the vLLM server")
     parser.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.5, help="vLLM GPU memory fraction (0.0-1.0)")
-    parser.add_argument("--max-prompt-tokens", type=int, default=3072, help="Hard cap for rendered prompt tokens")
+    parser.add_argument("--max-prompt-tokens", type=int, default=7680, help="Hard cap for rendered prompt tokens")
     parser.add_argument("--temperature", type=float, default=1.3)  # T>1 for 8B+ models to prevent premature convergence
     parser.add_argument("--logging-steps", type=int, default=1)
     parser.add_argument("--lora-r", type=int, default=64, help="LoRA rank")
@@ -386,6 +395,99 @@ def _first_mismatch_index(expected: list[int], actual: list[int]) -> int | None:
     if len(expected) != len(actual):
         return min(len(expected), len(actual))
     return None
+
+
+def _checkpoint_step(path: Path) -> int | None:
+    if not path.is_dir() or not path.name.startswith("checkpoint-"):
+        return None
+    suffix = path.name.removeprefix("checkpoint-")
+    return int(suffix) if suffix.isdigit() else None
+
+
+def resolve_final_checkpoint_dir(output_dir: Path, global_step: int | None) -> Path | None:
+    if global_step is not None:
+        exact_checkpoint = output_dir / f"checkpoint-{global_step}"
+        if _checkpoint_step(exact_checkpoint) is not None:
+            return exact_checkpoint
+
+    checkpoints: list[tuple[int, Path]] = []
+    if output_dir.exists():
+        for child in output_dir.iterdir():
+            step = _checkpoint_step(child)
+            if step is not None:
+                checkpoints.append((step, child))
+
+    if not checkpoints:
+        return None
+
+    checkpoints.sort(key=lambda item: item[0])
+    return checkpoints[-1][1]
+
+
+def validate_fsdp2_finalization_config(args: argparse.Namespace, *, is_fsdp2: bool) -> None:
+    if not is_fsdp2:
+        return
+    if args.push_to_hub:
+        raise ValueError(
+            "FSDP2 checkpoint-only finalization does not support --push-to-hub because "
+            "Trainer.push_to_hub() re-enters the distributed full-state save path. "
+            "Use the final checkpoint directory instead."
+        )
+    if args.save_steps <= 0:
+        raise ValueError(
+            "FSDP2 checkpoint-only finalization requires --save-steps > 0 so training "
+            "writes checkpoint-* directories."
+        )
+    if args.max_steps > 0 and args.save_steps > args.max_steps:
+        raise ValueError(
+            "FSDP2 checkpoint-only finalization requires at least one checkpoint before "
+            f"training ends; got save_steps={args.save_steps} > max_steps={args.max_steps}."
+        )
+
+
+def finalize_training_artifacts(
+    trainer,
+    output_dir: Path,
+    reward_log_path: Path,
+    *,
+    is_main_process: bool,
+    push_to_hub: bool,
+    hub_repo: str | None,
+) -> Path | None:
+    is_fsdp2 = getattr(getattr(trainer, "accelerator", None), "is_fsdp2", False)
+    if is_fsdp2:
+        if push_to_hub:
+            raise ValueError(
+                "FSDP2 checkpoint-only finalization does not support push_to_hub in the "
+                "post-train finalization path."
+            )
+        final_checkpoint = resolve_final_checkpoint_dir(
+            output_dir,
+            getattr(getattr(trainer, "state", None), "global_step", None),
+        )
+        if is_main_process:
+            if final_checkpoint is not None:
+                logger.info("FSDP2 checkpoint-only finalization: final artifact is %s", final_checkpoint)
+            else:
+                logger.warning(
+                    "FSDP2 checkpoint-only finalization found no checkpoint under %s; "
+                    "skipping root model export",
+                    output_dir,
+                )
+            logger.info("Reward log: %s", reward_log_path)
+        return final_checkpoint
+
+    trainer.save_model(str(output_dir))
+    if is_main_process:
+        logger.info("Model saved to %s", output_dir)
+        logger.info("Reward log: %s", reward_log_path)
+
+    if push_to_hub and hub_repo:
+        trainer.push_to_hub()
+        if is_main_process:
+            logger.info("Model pushed to https://huggingface.co/%s", hub_repo)
+
+    return output_dir
 
 
 def _log_prompt_budget_selection(
@@ -902,6 +1004,21 @@ class CudaCacheClearCallback(TrainerCallback):
                     control: TrainerControl, **kwargs):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def build_trainer_callbacks(args: argparse.Namespace, all_rewards: list[float]) -> list[TrainerCallback]:
+    callbacks: list[TrainerCallback] = []
+    if args.enable_early_stop:
+        callbacks.append(MasteryEarlyStopCallback(
+            all_rewards=all_rewards,
+            threshold=args.early_stop_threshold,
+            window=args.early_stop_window,
+        ))
+
+    callbacks.append(TemperatureAnnealCallback(end_temp=0.9, anneal_step=20))
+    callbacks.append(CudaCacheClearCallback())
+    return callbacks
+
 # ============================================================
 # Reward visualization
 # ============================================================
@@ -997,6 +1114,7 @@ def main() -> None:
     logger.info(f"Episodes:       {args.dataset_size}")
     logger.info(f"Generations/G:  {args.num_generations}")
     logger.info(f"vLLM mode:      {args.vllm_mode}")
+    logger.info(f"Max steps:      {args.max_steps}")
 
     # Server mode: HTTP is thread-safe, no lock needed
     global _vllm_lock
@@ -1006,6 +1124,15 @@ def main() -> None:
     logger.info(f"Prompt budget:  {args.max_prompt_tokens} tokens")
     logger.info(f"Episode budget: {args.max_episode_tokens} tokens")
     logger.info(f"Max turns:      {args.max_turns}")
+    if args.enable_early_stop:
+        logger.info(
+            "Stop policy:    mastery early stop enabled (threshold=%s%%, window=%s, safety cap=%s steps)",
+            int(args.early_stop_threshold * 100),
+            args.early_stop_window,
+            args.max_steps,
+        )
+    else:
+        logger.info("Stop policy:    manual; safety cap=%s steps; early stop disabled", args.max_steps)
 
     # ---- Tokenizer ----
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
@@ -1051,12 +1178,16 @@ def main() -> None:
     output_dir = Path(args.output_dir or default_output_dir)
 
     use_fsdp = os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
+    use_fsdp2 = use_fsdp and os.environ.get("FSDP_VERSION", "1") == "2"
     fsdp_activation_checkpointing = os.environ.get("FSDP_ACTIVATION_CHECKPOINTING", "false").lower() == "true"
     use_trainer_gradient_checkpointing = not (use_fsdp and fsdp_activation_checkpointing)
     if use_trainer_gradient_checkpointing:
         logger.info("Gradient checkpointing: Trainer-managed")
     else:
         logger.info("Gradient checkpointing: disabled in Trainer (FSDP activation checkpointing active)")
+    validate_fsdp2_finalization_config(args, is_fsdp2=use_fsdp2)
+    if use_fsdp2:
+        logger.info("Final artifact policy: FSDP2 checkpoint-only (checkpoint-* directories)")
 
     grpo_config = GRPOConfig(
         use_vllm=True,
@@ -1245,19 +1376,8 @@ def main() -> None:
     )
 
     # ---- Trainer ----
-    callbacks = []
-    if args.early_stop_threshold > 0:
-        callbacks.append(MasteryEarlyStopCallback(
-            all_rewards=all_rewards,
-            threshold=args.early_stop_threshold,
-            window=args.early_stop_window,
-        ))
-        logger.info(f"Early stopping: {args.early_stop_threshold:.0%} resolution over "
-                     f"{args.early_stop_window} episodes")
-
-    callbacks.append(TemperatureAnnealCallback(end_temp=0.9, anneal_step=20))
+    callbacks = build_trainer_callbacks(args, all_rewards)
     logger.info("Temperature anneal: 1.3 -> 0.9 at step 20")
-    callbacks.append(CudaCacheClearCallback())
 
     trainer = GRPOTrainer(
         model=args.model_id,
@@ -1306,15 +1426,14 @@ def main() -> None:
                 logger.warning(f"Could not generate reward plot: {e}")
 
     # ---- Save ----
-    trainer.save_model(str(output_dir))
-    if is_main_process:
-        logger.info(f"Model saved to {output_dir}")
-        logger.info(f"Reward log: {reward_log_path}")
-
-    if args.push_to_hub and args.hub_repo:
-        trainer.push_to_hub()
-        if is_main_process:
-            logger.info(f"Model pushed to https://huggingface.co/{args.hub_repo}")
+    finalize_training_artifacts(
+        trainer,
+        output_dir,
+        reward_log_path,
+        is_main_process=is_main_process,
+        push_to_hub=args.push_to_hub,
+        hub_repo=args.hub_repo,
+    )
 
     if is_main_process:
         logger.info("Done!")

@@ -45,6 +45,24 @@ class TrainingLikeTokenizer:
         return "".join(chr(token_id) for token_id in ids)
 
 
+class SpecialTokenTokenizer(TrainingLikeTokenizer):
+    all_special_ids = [0, 1]
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(ch) + 10 for ch in text]}
+
+    def decode(self, ids, skip_special_tokens=False):
+        rendered = []
+        for token_id in ids:
+            if token_id in self.all_special_ids:
+                if skip_special_tokens:
+                    continue
+                rendered.append(f"<special:{token_id}>")
+            else:
+                rendered.append(chr(token_id - 10))
+        return "".join(rendered)
+
+
 def test_implicit_assistant_prefix_ids_added_for_plain_command_with_training_template():
     tokenizer = TrainingLikeTokenizer()
 
@@ -114,6 +132,31 @@ def test_build_assistant_history_alignment_preserves_explicit_think_blocks():
     assert alignment.prefix_ids == []
     assert alignment.suffix_ids == tokenize_prompt(tokenizer, "</assistant>")
     assert alignment.completion_ids == raw_completion_ids
+
+
+def test_build_assistant_history_alignment_strips_hidden_special_tokens():
+    tokenizer = SpecialTokenTokenizer()
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "obs1"},
+    ]
+    assistant_text = "<think>\ntriage first\n</think>\n\nkubectl get pods"
+    visible_completion_ids = tokenize_prompt(tokenizer, assistant_text)
+    raw_completion_ids = [0, *visible_completion_ids, 1]
+
+    alignment = build_assistant_history_alignment(
+        tokenizer,
+        messages,
+        assistant_text,
+        raw_completion_ids,
+        [-0.1] * len(raw_completion_ids),
+        chat_template="training-template",
+    )
+
+    assert alignment.prefix_ids == []
+    assert alignment.suffix_ids == tokenize_prompt(tokenizer, "</assistant>")
+    assert alignment.completion_ids == visible_completion_ids
+    assert alignment.trimmed_token_ids == [0, 1]
 
 
 def test_rollout_transcript_sync_prompt_accepts_hidden_assistant_prefix_and_suffix():
