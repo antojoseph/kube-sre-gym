@@ -493,13 +493,12 @@ def rollout_once(
         completion_ids.extend(rollout_outputs["completion_ids"])
         logprobs.extend(rollout_outputs["logprobs"])
 
-        # Always decode with skip_special_tokens=True. In colocate mode, vLLM's
-        # sequence.text preserves <think>/<\/think> tags that break parse_commands.
-        # Server mode already decoded with skip_special_tokens=True, so both modes
-        # were generating thinking tokens — server just hid them.
+        # Decode and strip thinking tags. <think>/<\/think> are NOT special tokens
+        # in Qwen3 (token 151668), so skip_special_tokens doesn't remove them.
+        # The merged checkpoint generates these more than base+LoRA adapters.
         completion_text = tokenizer.decode(
             rollout_outputs["completion_ids"], skip_special_tokens=True
-        )
+        ).replace("<think>", "").replace("</think>", "").strip()
 
         # Parse and execute commands on real cluster
         commands = parse_commands(completion_text)
