@@ -1,0 +1,509 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import rollout_transcript
+import train
+from prompt_utils import apply_chat_template_without_thinking
+from rollout_transcript import (
+    build_assistant_history_alignment,
+    build_feedback_message_variants,
+    build_observation_message_variants,
+    choose_user_message_variant,
+    get_rollout_chat_template,
+    is_qwen3_acc_thinking_template,
+    render_conversation_prompt,
+    tokenize_prompt,
+)
+from train import SYSTEM_PROMPT, rollout_once
+
+
+class CharTokenizer:
+    chat_template = "fake-template"
+    pad_token = "<pad>"
+    eos_token = "<eos>"
+
+    def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, chat_template=None):
+        rendered = []
+        for message in messages:
+            rendered.append(f"<{message['role']}>{message['content']}</{message['role']}>")
+        if add_generation_prompt:
+            rendered.append("<assistant>")
+        return "".join(rendered)
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(ch) for ch in text]}
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(chr(token_id) for token_id in ids)
+
+
+class TrainingAwareTokenizer(CharTokenizer):
+    def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, chat_template=None):
+        rendered = []
+        for message in messages:
+            content = message["content"]
+            if (
+                chat_template == "training-template"
+                and message["role"] == "assistant"
+                and not content.lstrip().startswith("<think>")
+            ):
+                content = f"<think>\n\n</think>\n\n{content}"
+            rendered.append(f"<{message['role']}>{content}</{message['role']}>")
+        if add_generation_prompt:
+            rendered.append("<assistant>")
+        return "".join(rendered)
+
+
+class FakeEnv:
+    def __init__(self):
+        self.commands: list[str] = []
+
+    def reset(self):
+        return SimpleNamespace(
+            observation=SimpleNamespace(
+                command_output="Initial incident state",
+                cluster_status_summary="frontend unhealthy",
+                hint="Start by triaging the broken pods.",
+                steps_taken=0,
+                max_steps=15,
+            ),
+            reward=0.0,
+            done=False,
+        )
+
+    def step(self, action):
+        self.commands.append(action.command)
+        if action.command == "kubectl get pods -A":
+            return SimpleNamespace(
+                observation=SimpleNamespace(
+                    command_output="frontend-abc CrashLoopBackOff",
+                    cluster_status_summary="frontend still unhealthy",
+                    hint="Restart the broken frontend deployment.",
+                    steps_taken=1,
+                    max_steps=15,
+                ),
+                reward=0.3,
+                done=False,
+            )
+        if action.command == "kubectl rollout restart deployment/web -n frontend":
+            return SimpleNamespace(
+                observation=SimpleNamespace(
+                    command_output="deployment restarted",
+                    cluster_status_summary="all services healthy",
+                    hint="Incident resolved.",
+                    steps_taken=2,
+                    max_steps=15,
+                ),
+                reward=1.0,
+                done=True,
+            )
+        raise AssertionError(f"Unexpected command: {action.command}")
+
+
+def _load_cached_qwen3_tokenizer():
+    transformers = pytest.importorskip("transformers")
+    snapshot_root = Path.home() / ".cache" / "huggingface" / "hub" / "models--Qwen--Qwen3-8B" / "snapshots"
+    snapshots = sorted(snapshot_root.glob("*"))
+    if not snapshots:
+        pytest.skip("Qwen tokenizer is not cached locally")
+
+    return transformers.AutoTokenizer.from_pretrained(
+        str(snapshots[-1]),
+        local_files_only=True,
+        fix_mistral_regex=True,
+    )
+
+
+def test_choose_user_message_variant_drops_cluster_status_before_failing():
+    tokenizer = CharTokenizer()
+    observation = SimpleNamespace(
+        command_output="Short output",
+        cluster_status_summary="very-large-cluster-status " * 80,
+        hint="Short hint",
+        steps_taken=0,
+        max_steps=15,
+    )
+
+    selection = choose_user_message_variant(
+        tokenizer,
+        [{"role": "system", "content": "sys"}],
+        build_observation_message_variants(observation),
+        max_prompt_tokens=160,
+    )
+
+    assert selection.over_budget is False
+    assert selection.cluster_status_included is False
+    assert "CURRENT CLUSTER STATUS" not in selection.messages[-1]["content"]
+
+
+def test_rollout_once_inserts_env_feedback_between_turns(monkeypatch, tmp_path):
+    tokenizer = CharTokenizer()
+    env = FakeEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+    assistant_turns = [
+        "<think>\ntriage first\n</think>\n\nkubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    rollout_calls: list[str] = []
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        prompt_text = prompts[0]
+        rollout_calls.append(prompt_text)
+        text = assistant_turns[len(rollout_calls) - 1]
+        completion_ids = tokenize_prompt(tokenizer, text)
+        return [{
+            "prompt_ids": tokenize_prompt(tokenizer, prompt_text),
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": text,
+        }]
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+
+    rollout = rollout_once(
+        trainer=trainer,
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=2,
+        max_prompt_tokens=4096,
+        max_episode_tokens=4096,
+        rollout_chat_template=None,
+    )
+
+    initial_observation = env.reset().observation
+    initial_prompt = choose_user_message_variant(
+        tokenizer,
+        [{"role": "system", "content": SYSTEM_PROMPT}],
+        build_observation_message_variants(initial_observation),
+        max_prompt_tokens=4096,
+    )
+    prompt_ids = initial_prompt.prompt_ids
+    assistant_one_ids = tokenize_prompt(tokenizer, assistant_turns[0])
+    turn_one_feedback = choose_user_message_variant(
+        tokenizer,
+        initial_prompt.messages + [{"role": "assistant", "content": assistant_turns[0]}],
+        build_feedback_message_variants(
+            [{
+                "command": "kubectl get pods -A",
+                "output": "frontend-abc CrashLoopBackOff",
+                "hint": "Restart the broken frontend deployment.",
+            }],
+            SimpleNamespace(
+                command_output="frontend-abc CrashLoopBackOff",
+                cluster_status_summary="frontend still unhealthy",
+                hint="Restart the broken frontend deployment.",
+                steps_taken=1,
+                max_steps=15,
+            ),
+        ),
+        max_prompt_tokens=4096,
+    )
+    env_delta_ids = turn_one_feedback.prompt_ids[len(prompt_ids + assistant_one_ids) :]
+    assistant_two_ids = tokenize_prompt(tokenizer, assistant_turns[1])
+
+    assert env.commands == [
+        "kubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    assert rollout["prompt_ids"] == prompt_ids
+    assert rollout["completion_ids"] == assistant_one_ids + env_delta_ids + assistant_two_ids
+    assert rollout["env_mask"] == (
+        [1] * len(assistant_one_ids)
+        + [0] * len(env_delta_ids)
+        + [1] * len(assistant_two_ids)
+    )
+    assert rollout["logprobs"] == (
+        [-0.1] * len(assistant_one_ids)
+        + [0.0] * len(env_delta_ids)
+        + [-0.1] * len(assistant_two_ids)
+    )
+    assert len(rollout["completion_ids"]) == len(rollout["logprobs"]) == len(rollout["env_mask"])
+    assert rollout["total_reward"] == pytest.approx(1.3)
+
+
+def test_rollout_once_uses_local_prompt_ids_when_vllm_prompt_ids_drift(monkeypatch, tmp_path, caplog):
+    tokenizer = CharTokenizer()
+    env = FakeEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+    assistant_turns = [
+        "kubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    rollout_calls: list[str] = []
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        prompt_text = prompts[0]
+        call_idx = len(rollout_calls)
+        rollout_calls.append(prompt_text)
+        text = assistant_turns[call_idx]
+        completion_ids = tokenize_prompt(tokenizer, text)
+        prompt_ids = tokenize_prompt(tokenizer, prompt_text)
+        if call_idx == 1:
+            prompt_ids = [999999, *prompt_ids]
+        return [{
+            "prompt_ids": prompt_ids,
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": text,
+        }]
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+
+    with caplog.at_level("WARNING"):
+        rollout = rollout_once(
+            trainer=trainer,
+            env=env,
+            tokenizer=tokenizer,
+            system_prompt=SYSTEM_PROMPT,
+            max_turns=2,
+            max_prompt_tokens=4096,
+            max_episode_tokens=4096,
+            rollout_chat_template=None,
+        )
+
+    assert env.commands == [
+        "kubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    assert rollout["total_reward"] == pytest.approx(1.3)
+    assert any(
+        "vLLM prompt ids differ from local tokenizer" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_rollout_once_uses_tokenizer_decoded_completion_text_for_alignment(monkeypatch, tmp_path):
+    tokenizer = TrainingAwareTokenizer()
+    env = FakeEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+    assistant_turns = [
+        "kubectl get pods -A",
+        "<think>\ntriage first\n</think>\n\nkubectl rollout restart deployment/web -n frontend",
+    ]
+    returned_text = [
+        assistant_turns[0],
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    rollout_calls: list[str] = []
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        prompt_text = prompts[0]
+        call_idx = len(rollout_calls)
+        rollout_calls.append(prompt_text)
+        completion_ids = tokenize_prompt(tokenizer, assistant_turns[call_idx])
+        return [{
+            "prompt_ids": tokenize_prompt(tokenizer, prompt_text),
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": returned_text[call_idx],
+        }]
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+
+    rollout = rollout_once(
+        trainer=trainer,
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=2,
+        max_prompt_tokens=4096,
+        max_episode_tokens=4096,
+        rollout_chat_template="training-template",
+    )
+
+    assert env.commands == [
+        "kubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    assert rollout["total_reward"] == pytest.approx(1.3)
+
+
+def test_rollout_once_falls_back_to_env_masked_history_when_alignment_fails(monkeypatch, tmp_path, caplog):
+    tokenizer = TrainingAwareTokenizer()
+    env = FakeEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+    assistant_turns = [
+        "kubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    rollout_calls: list[str] = []
+    original_alignment = train.build_assistant_history_alignment
+    alignment_calls = {"count": 0}
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        prompt_text = prompts[0]
+        call_idx = len(rollout_calls)
+        rollout_calls.append(prompt_text)
+        completion_ids = tokenize_prompt(tokenizer, assistant_turns[call_idx])
+        return [{
+            "prompt_ids": tokenize_prompt(tokenizer, prompt_text),
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": assistant_turns[call_idx],
+        }]
+
+    def flaky_alignment(*args, **kwargs):
+        alignment_calls["count"] += 1
+        if alignment_calls["count"] == 2:
+            raise ValueError("synthetic alignment failure")
+        return original_alignment(*args, **kwargs)
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+    monkeypatch.setattr(train, "build_assistant_history_alignment", flaky_alignment)
+
+    with caplog.at_level("WARNING"):
+        rollout = rollout_once(
+            trainer=trainer,
+            env=env,
+            tokenizer=tokenizer,
+            system_prompt=SYSTEM_PROMPT,
+            max_turns=2,
+            max_prompt_tokens=4096,
+            max_episode_tokens=4096,
+            rollout_chat_template="training-template",
+        )
+
+    assert env.commands == [
+        "kubectl get pods -A",
+        "kubectl rollout restart deployment/web -n frontend",
+    ]
+    assert rollout["total_reward"] == pytest.approx(1.3)
+    assert any(
+        "falling back to env-masked canonical assistant history" in record.getMessage()
+        for record in caplog.records
+    )
+    assert any(
+        "contains_end_think_tag=False starts_with_newline=False" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_get_rollout_chat_template_leaves_non_qwen_templates_unchanged(monkeypatch):
+    tokenizer = SimpleNamespace(chat_template="fake-template")
+    plain_template = "{{- '<assistant>' + content }}"
+
+    monkeypatch.setattr(
+        rollout_transcript,
+        "get_training_chat_template",
+        lambda _tokenizer: plain_template,
+    )
+
+    assert get_rollout_chat_template(tokenizer) == plain_template
+    assert is_qwen3_acc_thinking_template(plain_template) is False
+
+
+def test_get_rollout_chat_template_switches_qwen_rewriting_templates(monkeypatch):
+    tokenizer = SimpleNamespace(chat_template="fake-template")
+    stock_qwen_template = (
+        "{%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}\n"
+        "{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}"
+    )
+
+    monkeypatch.setattr(
+        rollout_transcript,
+        "get_training_chat_template",
+        lambda _tokenizer: stock_qwen_template,
+    )
+
+    chat_template = get_rollout_chat_template(tokenizer)
+
+    assert chat_template != stock_qwen_template
+    assert is_qwen3_acc_thinking_template(chat_template)
+
+
+def test_qwen_rollout_chat_template_matches_no_thinking_prompt_on_first_turn():
+    tokenizer = _load_cached_qwen3_tokenizer()
+    rollout_chat_template = get_rollout_chat_template(tokenizer)
+
+    assert rollout_chat_template is not None
+    assert is_qwen3_acc_thinking_template(rollout_chat_template)
+
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "CURRENT OBSERVATION:\nfrontend CrashLoopBackOff"},
+    ]
+
+    assert render_conversation_prompt(
+        tokenizer,
+        messages,
+        chat_template=rollout_chat_template,
+    ) == apply_chat_template_without_thinking(tokenizer, messages)
+
+
+@pytest.mark.parametrize(
+    "assistant_text",
+    [
+        "kubectl get pods -A",
+        "<think>triage first</think>\n\nkubectl get pods -A",
+    ],
+    ids=["plain-command", "compact-think"],
+)
+def test_qwen_rollout_chat_template_preserves_exact_append_for_assistant_history(assistant_text):
+    tokenizer = _load_cached_qwen3_tokenizer()
+    rollout_chat_template = get_rollout_chat_template(tokenizer)
+
+    assert rollout_chat_template is not None
+    assert is_qwen3_acc_thinking_template(rollout_chat_template)
+
+    prompt_messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hi"},
+    ]
+    followup_messages = prompt_messages + [
+        {"role": "assistant", "content": assistant_text},
+        {"role": "user", "content": "frontend-abc CrashLoopBackOff"},
+    ]
+
+    generation_prompt_ids = tokenize_prompt(
+        tokenizer,
+        render_conversation_prompt(
+            tokenizer,
+            prompt_messages,
+            chat_template=rollout_chat_template,
+        ),
+    )
+    assistant_ids = tokenize_prompt(tokenizer, assistant_text)
+    followup_prompt_ids = tokenize_prompt(
+        tokenizer,
+        render_conversation_prompt(
+            tokenizer,
+            followup_messages,
+            chat_template=rollout_chat_template,
+        ),
+    )
+
+    alignment = build_assistant_history_alignment(
+        tokenizer,
+        prompt_messages,
+        assistant_text,
+        assistant_ids,
+        [-0.1] * len(assistant_ids),
+        chat_template=rollout_chat_template,
+    )
+
+    assert alignment.prefix_ids == []
+    assert alignment.suffix_ids
+    assert followup_prompt_ids[: len(generation_prompt_ids + assistant_ids)] == generation_prompt_ids + assistant_ids
+    assert followup_prompt_ids[
+        : len(
+            generation_prompt_ids
+            + alignment.completion_ids
+            + alignment.suffix_ids
+        )
+    ] == (
+        generation_prompt_ids
+        + alignment.completion_ids
+        + alignment.suffix_ids
+    )

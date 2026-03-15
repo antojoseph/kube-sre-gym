@@ -29,9 +29,25 @@ from vllm import LLM, SamplingParams
 from kube_sre_gym import KubeSreGymEnv, KubeSreGymAction
 
 try:
-    from .prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+    from .prompt_utils import strip_think_blocks
+    from .rollout_transcript import (
+        build_feedback_message_variants,
+        build_invalid_output_message_variants,
+        build_observation_message_variants,
+        choose_user_message_variant,
+        get_rollout_chat_template,
+        is_qwen3_acc_thinking_template,
+    )
 except ImportError:
-    from prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+    from prompt_utils import strip_think_blocks
+    from rollout_transcript import (
+        build_feedback_message_variants,
+        build_invalid_output_message_variants,
+        build_observation_message_variants,
+        choose_user_message_variant,
+        get_rollout_chat_template,
+        is_qwen3_acc_thinking_template,
+    )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -60,44 +76,6 @@ WORKFLOW:
 CRITICAL: There may be 2-3 faults across DIFFERENT namespaces. You must find and fix ALL of them."""
 
 
-def format_observation(obs) -> str:
-    """Format observation into agent-readable text."""
-    command_output = getattr(obs, "command_output", "") or ""
-    cluster_status = getattr(obs, "cluster_status_summary", "") or ""
-    hint = getattr(obs, "hint", "") or ""
-    steps = getattr(obs, "steps_taken", 0)
-    max_steps = getattr(obs, "max_steps", 15)
-
-    text = f"""{command_output}
-
-CURRENT CLUSTER STATUS:
-{cluster_status}"""
-
-    if hint:
-        text += f"\n\nHINT: {hint}"
-
-    text += f"\n\nStep {steps}/{max_steps}. Diagnose and fix this incident."
-    return text
-
-
-def format_history(history: list[dict]) -> str:
-    """Format conversation history into a condensed summary for the agent."""
-    if not history:
-        return ""
-    lines = ["PREVIOUS COMMANDS AND RESULTS:"]
-    for entry in history:
-        cmd = entry["command"]
-        output = entry["output"]
-        feedback = entry.get("feedback", "")
-        if len(output) > 300:
-            output = output[:300] + "... (truncated)"
-        lines.append(f"$ {cmd}")
-        lines.append(f"  Output: {output}")
-        if feedback:
-            lines.append(f"  Feedback: {feedback}")
-    return "\n".join(lines)
-
-
 def parse_commands(text: str) -> list[str]:
     """Extract kubectl/diagnose/fix commands from agent response."""
     commands = []
@@ -116,13 +94,6 @@ def parse_commands(text: str) -> list[str]:
         if len(commands) >= 2:
             break
     return commands
-
-
-def apply_chat_template(tokenizer, messages):
-    """Render a prompt with thinking disabled and no empty think preamble."""
-    return apply_chat_template_without_thinking(tokenizer, messages)
-
-
 # ============================================================
 # Training data cross-reference
 # ============================================================
@@ -157,6 +128,8 @@ def run_episode(
     tokenizer: AutoTokenizer,
     env: KubeSreGymEnv,
     max_turns: int,
+    max_prompt_tokens: int,
+    rollout_chat_template: str | None = None,
     lora_request=None,
 ) -> dict:
     """Run a single SRE episode and return metrics."""
@@ -166,45 +139,84 @@ def run_episode(
     step_rewards: list[float] = []
     commands_used: list[str] = []
     conversation_history: list[dict] = []
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    prompt_selection = choose_user_message_variant(
+        tokenizer,
+        messages,
+        build_observation_message_variants(observation),
+        max_prompt_tokens=max_prompt_tokens,
+        chat_template=rollout_chat_template,
+    )
+    if prompt_selection.over_budget:
+        logger.warning(
+            "Skipping eval episode because the initial prompt exceeds budget "
+            "(tokens=%s, budget=%s, cluster_status_included=%s, snapshot_chars=%s)",
+            prompt_selection.prompt_tokens,
+            max_prompt_tokens,
+            prompt_selection.cluster_status_included,
+            prompt_selection.snapshot_chars,
+        )
+        return {
+            "total_reward": -1.0,
+            "steps_taken": 0,
+            "resolved": False,
+            "commands_used": [],
+        }
+    messages = prompt_selection.messages
 
     for _turn in range(max_turns):
         if result.done:
             break
 
-        # Build prompt with history
-        history_text = format_history(conversation_history)
-        obs_text = format_observation(observation)
-
-        if history_text:
-            user_prompt = f"{history_text}\n\n---\n\nCURRENT OBSERVATION:\n{obs_text}"
-        else:
-            user_prompt = obs_text
-
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ]
-        prompt_text = apply_chat_template(tokenizer, messages)
+        prompt_text = prompt_selection.prompt_text
 
         # Generate with vLLM
         gen_kwargs = dict(prompts=[prompt_text], sampling_params=sampling_params)
         if lora_request is not None:
             gen_kwargs["lora_request"] = lora_request
         outputs = llm.generate(**gen_kwargs)
-        completion_text = strip_think_blocks(outputs[0].outputs[0].text)
+        assistant_text = outputs[0].outputs[0].text
+        messages.append({"role": "assistant", "content": assistant_text})
+        completion_text = strip_think_blocks(assistant_text)
 
         # Parse and execute commands
         commands = parse_commands(completion_text)
         if not commands:
             step_rewards.append(-0.5)
+            invalid_command = (completion_text or assistant_text).strip()
             conversation_history.append({
-                "command": completion_text[:100].strip(),
+                "command": invalid_command[:100],
                 "output": "(no valid command parsed)",
                 "reward": -0.5,
                 "feedback": "Invalid output.",
             })
+
+            if _turn + 1 >= max_turns:
+                continue
+
+            prompt_selection = choose_user_message_variant(
+                tokenizer,
+                messages,
+                build_invalid_output_message_variants(assistant_text, observation),
+                max_prompt_tokens=max_prompt_tokens,
+                chat_template=rollout_chat_template,
+            )
+            if prompt_selection.over_budget:
+                logger.warning(
+                    "Ending eval episode because invalid-output feedback exceeds budget "
+                    "(tokens=%s, budget=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                    prompt_selection.prompt_tokens,
+                    max_prompt_tokens,
+                    prompt_selection.cluster_status_included,
+                    prompt_selection.snapshot_chars,
+                )
+                step_rewards.append(-0.25)
+                break
+
+            messages = prompt_selection.messages
             continue
 
+        command_events: list[dict[str, str]] = []
         for cmd in commands:
             commands_used.append(cmd)
             try:
@@ -215,6 +227,11 @@ def run_episode(
 
                 cmd_output = getattr(observation, "command_output", "") or ""
                 hint = getattr(observation, "hint", "") or ""
+                command_events.append({
+                    "command": cmd,
+                    "output": cmd_output,
+                    "hint": hint,
+                })
                 conversation_history.append({
                     "command": cmd,
                     "output": cmd_output[:500],
@@ -227,6 +244,12 @@ def run_episode(
             except Exception as e:
                 logger.warning(f"Step error: {e}")
                 step_rewards.append(-0.1)
+                command_events.append({
+                    "command": cmd,
+                    "output": "",
+                    "hint": "",
+                    "error": str(e),
+                })
                 conversation_history.append({
                     "command": cmd,
                     "output": f"ERROR: {e}",
@@ -234,6 +257,30 @@ def run_episode(
                     "feedback": "",
                 })
                 break
+
+        if result.done or _turn + 1 >= max_turns:
+            continue
+
+        prompt_selection = choose_user_message_variant(
+            tokenizer,
+            messages,
+            build_feedback_message_variants(command_events, observation),
+            max_prompt_tokens=max_prompt_tokens,
+            chat_template=rollout_chat_template,
+        )
+        if prompt_selection.over_budget:
+            logger.warning(
+                "Ending eval episode because environment feedback exceeds budget "
+                "(tokens=%s, budget=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                prompt_selection.prompt_tokens,
+                max_prompt_tokens,
+                prompt_selection.cluster_status_included,
+                prompt_selection.snapshot_chars,
+            )
+            step_rewards.append(-0.25)
+            break
+
+        messages = prompt_selection.messages
 
     total_reward = sum(step_rewards) if step_rewards else -1.0
     resolved = result.done and total_reward > 0
@@ -257,7 +304,9 @@ def evaluate_model(
     env_url: str,
     num_episodes: int,
     max_turns: int,
+    max_prompt_tokens: int,
     model_label: str,
+    rollout_chat_template: str | None = None,
     lora_request=None,
 ) -> list[dict]:
     """Run num_episodes episodes and return per-episode results."""
@@ -275,6 +324,8 @@ def evaluate_model(
                 tokenizer=tokenizer,
                 env=env,
                 max_turns=max_turns,
+                max_prompt_tokens=max_prompt_tokens,
+                rollout_chat_template=rollout_chat_template,
                 lora_request=lora_request,
             )
             elapsed = time.time() - t0
@@ -454,8 +505,10 @@ def parse_args() -> argparse.Namespace:
                         help="OpenEnv server URL (default: http://localhost:8000)")
     parser.add_argument("--num-eval-episodes", type=int, default=5,
                         help="Number of eval episodes per model (default: 5)")
-    parser.add_argument("--max-turns", type=int, default=15,
-                        help="Max agent turns per episode (default: 15)")
+    parser.add_argument("--max-turns", type=int, default=12,
+                        help="Max agent turns per episode (default: 12)")
+    parser.add_argument("--max-prompt-tokens", type=int, default=3072,
+                        help="Hard cap for rendered prompts during eval")
     parser.add_argument("--output-dir", default=".",
                         help="Directory for eval_results.json and eval_results.png")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8,
@@ -480,11 +533,18 @@ def main():
     logger.info(f"Env URL:          {args.env_url}")
     logger.info(f"Episodes/model:   {args.num_eval_episodes}")
     logger.info(f"Max turns:        {args.max_turns}")
+    logger.info(f"Prompt budget:    {args.max_prompt_tokens}")
 
     # Tokenizer (same for base and LoRA)
     tokenizer = AutoTokenizer.from_pretrained(args.base_model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    rollout_chat_template = get_rollout_chat_template(tokenizer)
+    if rollout_chat_template is not None:
+        if is_qwen3_acc_thinking_template(rollout_chat_template):
+            logger.info("Using Qwen3 accumulated-thinking chat template for exact append-only eval prompts")
+        else:
+            logger.info("Using training chat template for prefix-preserving eval prompts")
 
     # Sampling params — lower temperature for deterministic eval
     sampling_params = SamplingParams(temperature=0.3, max_tokens=512)
@@ -515,7 +575,9 @@ def main():
         env_url=args.env_url,
         num_episodes=args.num_eval_episodes,
         max_turns=args.max_turns,
+        max_prompt_tokens=args.max_prompt_tokens,
         model_label="BASE",
+        rollout_chat_template=rollout_chat_template,
     )
 
     # ---- Evaluate trained model (LoRA) ----
@@ -533,7 +595,9 @@ def main():
             env_url=args.env_url,
             num_episodes=args.num_eval_episodes,
             max_turns=args.max_turns,
+            max_prompt_tokens=args.max_prompt_tokens,
             model_label="TRAINED",
+            rollout_chat_template=rollout_chat_template,
             lora_request=lora_request,
         )
 

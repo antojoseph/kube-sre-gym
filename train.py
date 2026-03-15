@@ -37,6 +37,8 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRL_EXPERIMENTAL_SILENCE", "1")
 
 import torch
+from accelerate import PartialState
+from accelerate.utils import gather_object
 from datasets import Dataset
 from transformers import AutoTokenizer
 
@@ -53,8 +55,34 @@ except ImportError:
 
 try:
     from .prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+    from .rollout_transcript import (
+        RolloutTranscript,
+        build_assistant_history_alignment,
+        build_feedback_message_variants,
+        build_invalid_output_message_variants,
+        build_observation_message_variants,
+        count_prompt_tokens,
+        format_observation,
+        get_rollout_chat_template,
+        is_qwen3_acc_thinking_template,
+        choose_user_message_variant,
+        render_assistant_history_ids,
+    )
 except ImportError:
     from prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+    from rollout_transcript import (
+        RolloutTranscript,
+        build_assistant_history_alignment,
+        build_feedback_message_variants,
+        build_invalid_output_message_variants,
+        build_observation_message_variants,
+        count_prompt_tokens,
+        format_observation,
+        get_rollout_chat_template,
+        is_qwen3_acc_thinking_template,
+        choose_user_message_variant,
+        render_assistant_history_ids,
+    )
 
 
 # ---- TRL 0.29.0 / vLLM 0.11.x compatibility ----
@@ -188,8 +216,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--env-url", default="http://localhost:8000", help="OpenEnv server base URL (worker 0)")
     parser.add_argument("--num-env-workers", type=int, default=1, help="Parallel env workers (each on consecutive ports)")
     parser.add_argument("--dataset-size", type=int, default=50, help="Number of training episodes")
-    parser.add_argument("--max-turns", type=int, default=25, help="Max commands per episode")
+    parser.add_argument("--max-turns", type=int, default=12, help="Max commands per episode")
     parser.add_argument("--max-new-tokens", type=int, default=256, help="Max tokens per agent response")
+    parser.add_argument("--max-episode-tokens", type=int, default=12288,
+                        help="Hard cap for accumulated prompt+completion tokens in one episode")
     parser.add_argument("--num-generations", type=int, default=8, help="G for GRPO (8+ recommended for stable advantage estimation)")
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=2)
@@ -234,31 +264,6 @@ def _truncate_text(text: str, max_chars: int) -> str:
         return text
     return text[:max_chars] + "... (truncated)"
 
-
-def format_observation(obs, *, include_cluster_status: bool = True) -> str:
-    """Format observation into agent-readable text."""
-    command_output = getattr(obs, "command_output", "") or ""
-    cluster_status = getattr(obs, "cluster_status_summary", "") or ""
-    hint = getattr(obs, "hint", "") or ""
-    steps = getattr(obs, "steps_taken", 0)
-    max_steps = getattr(obs, "max_steps", 15)
-
-    text = command_output
-    if include_cluster_status and cluster_status:
-        text += f"\n\nCURRENT CLUSTER STATUS:\n{cluster_status}"
-
-    if hint:
-        text += f"\n\nHINT: {hint}"
-
-    remaining = max_steps - steps
-    text += f"\n\nStep {steps}/{max_steps}."
-    if remaining <= 5 and steps > 0:
-        text += f" WARNING: Only {remaining} steps left! Apply fixes NOW or the incident will timeout."
-    else:
-        text += " Diagnose and fix this incident."
-    return text
-
-
 def format_history(
     history: list[dict],
     *,
@@ -279,10 +284,6 @@ def format_history(
         if feedback:
             lines.append(f"  Feedback: {feedback}")
     return "\n".join(lines)
-
-
-def count_prompt_tokens(tokenizer, prompt_text: str) -> int:
-    return len(tokenizer(prompt_text, add_special_tokens=False)["input_ids"])
 
 
 def build_bounded_prompt(
@@ -375,6 +376,15 @@ def apply_chat_template(tokenizer, messages):
     return apply_chat_template_without_thinking(tokenizer, messages)
 
 
+def _first_mismatch_index(expected: list[int], actual: list[int]) -> int | None:
+    for idx, (expected_id, actual_id) in enumerate(zip(expected, actual)):
+        if expected_id != actual_id:
+            return idx
+    if len(expected) != len(actual):
+        return min(len(expected), len(actual))
+    return None
+
+
 # ============================================================
 # Rollout — one full SRE episode
 # ============================================================
@@ -386,93 +396,79 @@ def rollout_once(
     system_prompt: str,
     max_turns: int,
     max_prompt_tokens: int,
+    max_episode_tokens: int,
+    rollout_chat_template: str | None = None,
 ) -> dict[str, list]:
-    """
-    Run one full K8s incident episode.
-
-    The agent builds a conversation history across turns so it can do
-    multi-step diagnosis (triage -> investigate -> fix -> verify).
-    Each turn, the full history is included in the prompt so the agent
-    knows what it already tried.
-
-    Token accumulation: prompt_ids and completion_ids are extended across
-    turns. This matches the TRL OpenEnv pattern (see wordle example) —
-    GRPO assigns episode-level reward to the full token sequence.
-    """
+    """Run one full K8s incident episode with an append-only transcript."""
     result = env.reset()
     observation = result.observation
 
-    prompt_ids: list[int] = []
-    completion_ids: list[int] = []
-    logprobs: list[float] = []
     step_rewards: list[float] = []
-
-    # Conversation history — agent needs this to avoid repeating commands
-    # and to build on previous investigation results
     conversation_history: list[dict] = []
-
-    MAX_TOTAL_TOKENS = 4096  # cap to prevent OOM during backward pass
     is_main_process = getattr(getattr(trainer, "accelerator", None), "is_main_process", True)
+    transcript = RolloutTranscript(messages=[{"role": "system", "content": system_prompt}])
+    prompt_selection = choose_user_message_variant(
+        tokenizer,
+        transcript.messages,
+        build_observation_message_variants(observation),
+        max_prompt_tokens=max_prompt_tokens,
+        chat_template=rollout_chat_template,
+    )
+
+    if prompt_selection.over_budget:
+        logger.warning(
+            "Skipping episode because the initial prompt exceeds budget even after trimming "
+            "(tokens=%s, budget=%s, cluster_status_included=%s, snapshot_chars=%s)",
+            prompt_selection.prompt_tokens,
+            max_prompt_tokens,
+            prompt_selection.cluster_status_included,
+            prompt_selection.snapshot_chars,
+        )
+        step_rewards.append(-0.25)
+        conversation_history.append({
+            "command": "(generation skipped)",
+            "output": "Initial prompt exceeded token budget.",
+            "reward": -0.25,
+            "feedback": "Cluster snapshot omitted but the prompt still did not fit.",
+        })
+    else:
+        transcript.messages = prompt_selection.messages
 
     for _turn in range(max_turns):
-        if result.done:
+        if result.done or prompt_selection.over_budget:
             break
-
-        # Stop if we've accumulated too many tokens (prevents CUDA OOM)
-        if len(completion_ids) >= MAX_TOTAL_TOKENS:
-            break
-
-        prompt_payload = build_bounded_prompt(
-            tokenizer,
-            system_prompt,
-            observation,
-            conversation_history,
-            max_prompt_tokens=max_prompt_tokens,
-        )
-        prompt_text = prompt_payload["prompt_text"]
-        prompt_tokens = prompt_payload["prompt_tokens"]
-        history_entries = prompt_payload["history_entries"]
-        cluster_status_included = prompt_payload["cluster_status_included"]
-        snapshot_chars = prompt_payload["snapshot_chars"]
-
-        if prompt_payload["over_budget"]:
-            logger.warning(
-                "Skipping generation because prompt exceeds budget even after trimming "
-                "(tokens=%s, budget=%s, history_entries=%s, cluster_status_included=%s, snapshot_chars=%s)",
-                prompt_tokens,
-                max_prompt_tokens,
-                history_entries,
-                cluster_status_included,
-                snapshot_chars,
+        if transcript.total_tokens >= max_episode_tokens:
+            logger.info(
+                "Stopping episode at turn %s because token cap was reached (total=%s, limit=%s)",
+                _turn + 1,
+                transcript.total_tokens,
+                max_episode_tokens,
             )
-            step_rewards.append(-0.25)
-            conversation_history.append({
-                "command": "(generation skipped)",
-                "output": "Prompt exceeded token budget.",
-                "reward": -0.25,
-                "feedback": "Cluster snapshot omitted but prompt still did not fit.",
-            })
             break
+
+        prompt_text = prompt_selection.prompt_text
+        prompt_tokens = prompt_selection.prompt_tokens
+        cluster_status_included = prompt_selection.cluster_status_included
+        snapshot_chars = prompt_selection.snapshot_chars
 
         if is_main_process:
             logger.info(
-                "Prompt stats: tokens=%s history_entries=%s cluster_status_included=%s snapshot_chars=%s",
+                "Turn %s prompt stats: tokens=%s cluster_status_included=%s snapshot_chars=%s",
+                _turn + 1,
                 prompt_tokens,
-                history_entries,
                 cluster_status_included,
                 snapshot_chars,
             )
 
-        # Generate with vLLM via TRL (serialized — colocate mode isn't thread-safe)
         generation_started = time.perf_counter()
         try:
             with _vllm_lock:
                 rollout_outputs = generate_rollout_completions(trainer, [prompt_text])[0]
         except Exception:
             logger.exception(
-                "Generation failed (prompt_tokens=%s, history_entries=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                "Generation failed at turn %s (prompt_tokens=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                _turn + 1,
                 prompt_tokens,
-                history_entries,
                 cluster_status_included,
                 snapshot_chars,
             )
@@ -480,35 +476,170 @@ def rollout_once(
         generation_latency = time.perf_counter() - generation_started
         if is_main_process:
             logger.info("Generation latency: %.2fs", generation_latency)
-        if not prompt_ids:
-            # First turn only: keep as the initial prompt context
-            prompt_ids = list(rollout_outputs["prompt_ids"])
-        completion_ids.extend(rollout_outputs["completion_ids"])
-        logprobs.extend(rollout_outputs["logprobs"])
 
-        # Strip whole reasoning blocks before parsing commands. Qwen emits
-        # <think>...</think> as normal text tokens, so skip_special_tokens
-        # does not remove them.
-        completion_text = strip_think_blocks(
-            tokenizer.decode(
-                rollout_outputs["completion_ids"],
-                skip_special_tokens=True,
+        local_prompt_ids = prompt_selection.prompt_ids
+        remote_prompt_ids = list(rollout_outputs.get("prompt_ids", []))
+        mismatch_index = _first_mismatch_index(local_prompt_ids, remote_prompt_ids)
+        if mismatch_index is not None:
+            logger.warning(
+                "Turn %s vLLM prompt ids differ from local tokenizer at token %s "
+                "(local=%s remote=%s); using local prompt ids for transcript sync",
+                _turn + 1,
+                mismatch_index,
+                len(local_prompt_ids),
+                len(remote_prompt_ids),
             )
+
+        try:
+            env_tokens = transcript.sync_prompt(local_prompt_ids)
+        except ValueError as exc:
+            raise ValueError(f"Prompt prefix mismatch at turn {_turn + 1}: {exc}") from exc
+
+        completion_ids = rollout_outputs["completion_ids"]
+        completion_logprobs = rollout_outputs["logprobs"]
+        assistant_text = tokenizer.decode(
+            completion_ids,
+            skip_special_tokens=True,
+        )
+        vllm_text = rollout_outputs.get("text")
+        if vllm_text is not None and vllm_text != assistant_text:
+            logger.warning(
+                "Turn %s vLLM text differs from tokenizer-decoded completion text "
+                "(vllm_chars=%s decoded_chars=%s); using decoded text for alignment",
+                _turn + 1,
+                len(vllm_text),
+                len(assistant_text),
+            )
+        assistant_prefix_ids: list[int] = []
+        assistant_suffix_ids: list[int] = []
+        if rollout_chat_template is not None:
+            try:
+                assistant_alignment = build_assistant_history_alignment(
+                    tokenizer,
+                    transcript.messages,
+                    assistant_text,
+                    completion_ids,
+                    completion_logprobs,
+                    chat_template=rollout_chat_template,
+                )
+            except ValueError as exc:
+                contains_end_think_tag = "</think>" in assistant_text
+                starts_with_newline = assistant_text.startswith(("\n", "\r"))
+                assistant_text_for_history = assistant_text
+                try:
+                    assistant_history_ids = render_assistant_history_ids(
+                        tokenizer,
+                        transcript.messages,
+                        assistant_text_for_history,
+                        chat_template=rollout_chat_template,
+                    )
+                except ValueError:
+                    if not starts_with_newline:
+                        raise
+                    assistant_text_for_history = assistant_text.lstrip("\r\n")
+                    assistant_history_ids = render_assistant_history_ids(
+                        tokenizer,
+                        transcript.messages,
+                        assistant_text_for_history,
+                        chat_template=rollout_chat_template,
+                    )
+                logger.warning(
+                    "Turn %s assistant-history alignment failed (%s); "
+                    "falling back to env-masked canonical assistant history "
+                    "(tokens=%s chars=%s contains_end_think_tag=%s starts_with_newline=%s)",
+                    _turn + 1,
+                    exc,
+                    len(assistant_history_ids),
+                    len(assistant_text_for_history),
+                    contains_end_think_tag,
+                    starts_with_newline,
+                )
+                assistant_text = assistant_text_for_history
+                assistant_prefix_ids = assistant_history_ids
+                assistant_suffix_ids = []
+                completion_ids = []
+                completion_logprobs = []
+                assistant_alignment = None
+            if assistant_alignment is not None:
+                assistant_prefix_ids = assistant_alignment.prefix_ids
+                assistant_suffix_ids = assistant_alignment.suffix_ids
+                completion_ids = assistant_alignment.completion_ids
+                completion_logprobs = assistant_alignment.logprobs
+                if is_main_process and (
+                    assistant_prefix_ids
+                    or assistant_suffix_ids
+                    or assistant_alignment.trimmed_token_ids
+                ):
+                    logger.info(
+                        "Turn %s assistant-history alignment: prefix=%s suffix=%s trimmed_trailing=%s",
+                        _turn + 1,
+                        len(assistant_prefix_ids),
+                        len(assistant_suffix_ids),
+                        len(assistant_alignment.trimmed_token_ids),
+                    )
+        assistant_tokens = transcript.append_assistant(
+            completion_ids,
+            completion_logprobs,
+            assistant_text,
+            prefix_ids=assistant_prefix_ids,
+            suffix_ids=assistant_suffix_ids,
         )
 
-        # Parse and execute commands on real cluster
+        if is_main_process:
+            logger.info(
+                "Turn %s token accounting: prompt=%s assistant=%s env=%s total=%s",
+                _turn + 1,
+                prompt_tokens,
+                assistant_tokens,
+                env_tokens,
+                transcript.total_tokens,
+            )
+
+        completion_text = strip_think_blocks(assistant_text)
         commands = parse_commands(completion_text)
         if not commands:
             step_rewards.append(-0.5)
+            invalid_command = (completion_text or assistant_text).strip()
             conversation_history.append({
-                "agent_text": completion_text[:500],
-                "command": completion_text[:100].strip(),
+                "agent_text": assistant_text[:500],
+                "command": invalid_command[:100],
                 "output": "(no valid command parsed)",
                 "reward": -0.5,
                 "feedback": "Invalid output — expected kubectl/diagnose:/fix: command.",
             })
+
+            if _turn + 1 >= max_turns or transcript.total_tokens >= max_episode_tokens:
+                continue
+
+            prompt_selection = choose_user_message_variant(
+                tokenizer,
+                transcript.messages,
+                build_invalid_output_message_variants(assistant_text, observation),
+                max_prompt_tokens=max_prompt_tokens,
+                chat_template=rollout_chat_template,
+            )
+            if prompt_selection.over_budget:
+                logger.warning(
+                    "Ending episode because invalid-output feedback exceeds budget "
+                    "(tokens=%s, budget=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                    prompt_selection.prompt_tokens,
+                    max_prompt_tokens,
+                    prompt_selection.cluster_status_included,
+                    prompt_selection.snapshot_chars,
+                )
+                step_rewards.append(-0.25)
+                conversation_history.append({
+                    "command": "(episode terminated)",
+                    "output": "Invalid-output feedback exceeded token budget.",
+                    "reward": -0.25,
+                    "feedback": "Most recent feedback did not fit within the prompt budget.",
+                })
+                break
+
+            transcript.messages = prompt_selection.messages
             continue
 
+        command_events: list[dict[str, str]] = []
         for cmd in commands:
             try:
                 result = env.step(KubeSreGymAction(command=cmd))
@@ -516,11 +647,15 @@ def rollout_once(
                 step_rewards.append(reward)
                 observation = result.observation
 
-                # Record in history for next turn's context
                 cmd_output = getattr(observation, "command_output", "") or ""
                 hint = getattr(observation, "hint", "") or ""
+                command_events.append({
+                    "command": cmd,
+                    "output": cmd_output,
+                    "hint": hint,
+                })
                 conversation_history.append({
-                    "agent_text": completion_text[:500],
+                    "agent_text": assistant_text[:500],
                     "command": cmd,
                     "output": cmd_output[:500],
                     "reward": reward,
@@ -530,15 +665,53 @@ def rollout_once(
                 if result.done:
                     break
             except Exception as e:
-                logger.warning(f"Step error: {e}")
+                logger.warning("Step error: %s", e)
                 step_rewards.append(-0.1)
-                conversation_history.append({
+                error_text = str(e)
+                command_events.append({
                     "command": cmd,
-                    "output": f"ERROR: {e}",
+                    "output": "",
+                    "hint": "",
+                    "error": error_text,
+                })
+                conversation_history.append({
+                    "agent_text": assistant_text[:500],
+                    "command": cmd,
+                    "output": f"ERROR: {error_text}",
                     "reward": -0.1,
                     "feedback": "",
                 })
                 break
+
+        if result.done or _turn + 1 >= max_turns or transcript.total_tokens >= max_episode_tokens:
+            continue
+
+        prompt_selection = choose_user_message_variant(
+            tokenizer,
+            transcript.messages,
+            build_feedback_message_variants(command_events, observation),
+            max_prompt_tokens=max_prompt_tokens,
+            chat_template=rollout_chat_template,
+        )
+        if prompt_selection.over_budget:
+            logger.warning(
+                "Ending episode because environment feedback exceeds budget "
+                "(tokens=%s, budget=%s, cluster_status_included=%s, snapshot_chars=%s)",
+                prompt_selection.prompt_tokens,
+                max_prompt_tokens,
+                prompt_selection.cluster_status_included,
+                prompt_selection.snapshot_chars,
+            )
+            step_rewards.append(-0.25)
+            conversation_history.append({
+                "command": "(episode terminated)",
+                "output": "Environment feedback exceeded token budget.",
+                "reward": -0.25,
+                "feedback": "Most recent feedback did not fit within the prompt budget.",
+            })
+            break
+
+        transcript.messages = prompt_selection.messages
 
     # Aggregate rewards
     total_reward = sum(step_rewards) if step_rewards else -1.0
@@ -567,9 +740,10 @@ def rollout_once(
         logger.warning(f"Failed to save agent transcript: {e}")
 
     return {
-        "prompt_ids": prompt_ids,
-        "completion_ids": completion_ids,
-        "logprobs": logprobs,
+        "prompt_ids": transcript.prompt_ids,
+        "completion_ids": transcript.completion_ids,
+        "logprobs": transcript.logprobs,
+        "env_mask": transcript.env_mask,
         "total_reward": total_reward,
     }
 
@@ -739,6 +913,8 @@ def _assign_workers(all_envs: list, rank: int, world_size: int) -> list:
 def main() -> None:
     patch_trl_vllm_compat()
     args = parse_args()
+    distributed_state = PartialState()
+    is_main_process = distributed_state.is_main_process
 
     logger.info("=" * 60)
     logger.info("K8s SRE Agent — GRPO Training (OpenEnv + TRL)")
@@ -756,11 +932,19 @@ def main() -> None:
         _vllm_lock = contextlib.nullcontext()
         logger.info("vLLM lock disabled (server mode)")
     logger.info(f"Prompt budget:  {args.max_prompt_tokens} tokens")
+    logger.info(f"Episode budget: {args.max_episode_tokens} tokens")
+    logger.info(f"Max turns:      {args.max_turns}")
 
     # ---- Tokenizer ----
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    rollout_chat_template = get_rollout_chat_template(tokenizer)
+    if rollout_chat_template is not None:
+        if is_qwen3_acc_thinking_template(rollout_chat_template):
+            logger.info("Using Qwen3 accumulated-thinking chat template for exact append-only rollouts")
+        else:
+            logger.info("Using training chat template for prefix-preserving rollouts")
 
     # ---- Connect to OpenEnv server(s) ----
     # In colocate mode, each FSDP rank runs its own rollout_func and needs
@@ -774,24 +958,33 @@ def main() -> None:
 
     if args.vllm_mode == "colocate":
         # Colocate: each rank runs rollout_func, partition workers
-        _rank = int(os.environ.get("RANK", 0))
-        _world = int(os.environ.get("WORLD_SIZE", 1))
+        _rank = distributed_state.process_index
+        _world = distributed_state.num_processes
         envs = _assign_workers(all_envs, _rank, _world)
         logger.info(f"  Rank {_rank}/{_world}: {len(envs)} env workers assigned")
     else:
         # Server: only rank 0 runs rollout_func, uses all workers
         envs = all_envs
         logger.info(f"  Connected to {len(envs)} env workers")
-    env = envs[0] if envs else all_envs[0]
-
     # ---- Dataset (each entry triggers one episode) ----
     dataset_prompt = "Diagnose and fix this Kubernetes incident."
     dataset = Dataset.from_dict({"prompt": [dataset_prompt] * args.dataset_size})
 
     # ---- GRPO Config (matches wordle.py pattern) ----
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    timestamp_parts = [datetime.now().strftime("%Y-%m-%d_%H-%M-%S") if is_main_process else None]
+    if distributed_state.num_processes > 1 and torch.distributed.is_initialized():
+        torch.distributed.broadcast_object_list(timestamp_parts, src=0)
+    timestamp = timestamp_parts[0]
     default_output_dir = Path("outputs") / f"k8s-sre-grpo-{sanitize_name(args.model_id)}-{timestamp}"
     output_dir = Path(args.output_dir or default_output_dir)
+
+    use_fsdp = os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
+    fsdp_activation_checkpointing = os.environ.get("FSDP_ACTIVATION_CHECKPOINTING", "false").lower() == "true"
+    use_trainer_gradient_checkpointing = not (use_fsdp and fsdp_activation_checkpointing)
+    if use_trainer_gradient_checkpointing:
+        logger.info("Gradient checkpointing: Trainer-managed")
+    else:
+        logger.info("Gradient checkpointing: disabled in Trainer (FSDP activation checkpointing active)")
 
     grpo_config = GRPOConfig(
         use_vllm=True,
@@ -816,8 +1009,8 @@ def main() -> None:
         save_steps=args.save_steps,
         temperature=args.temperature,
         report_to=args.report_to,
-        gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
+        gradient_checkpointing=use_trainer_gradient_checkpointing,
+        gradient_checkpointing_kwargs={"use_reentrant": False} if use_trainer_gradient_checkpointing else None,
         push_to_hub=args.push_to_hub,
         hub_model_id=args.hub_repo if args.push_to_hub else None,
         hub_strategy="every_save",  # push each checkpoint to HF, not just final
@@ -831,43 +1024,81 @@ def main() -> None:
     # ---- Reward CSV logger ----
     import csv
     reward_log_path = output_dir / args.reward_log
-    output_dir.mkdir(parents=True, exist_ok=True)
-    episode_counter = [0]  # mutable counter for closure
+    if is_main_process:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    distributed_state.wait_for_everyone()
+
+    episode_counter = [0]  # main-process global counter
     all_rewards = []  # track all episode rewards for running stats
+    reward_sum = [0.0]
+    best_reward = [float("-inf")]
 
-    with open(reward_log_path, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["episode", "total_reward", "timestamp"])
+    if is_main_process:
+        with open(reward_log_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["episode", "total_reward", "timestamp"])
+    distributed_state.wait_for_everyone()
 
-    def _log_episode(total_r: float):
-        episode_counter[0] += 1
-        all_rewards.append(total_r)
+    def _log_episodes(local_rewards: list[float]):
+        global_rewards = list(gather_object(local_rewards))
+        if not global_rewards:
+            return
+
+        pending_rows = []
+        pending_metrics = []
+        for total_r in global_rewards:
+            all_rewards.append(total_r)
+            reward_sum[0] += total_r
+            best_reward[0] = max(best_reward[0], total_r)
+
+            n = len(all_rewards)
+            mean_all = reward_sum[0] / n
+            last10 = all_rewards[-10:]
+            mean_10 = sum(last10) / len(last10)
+
+            if not is_main_process:
+                continue
+
+            episode_counter[0] += 1
+            pending_rows.append([episode_counter[0], total_r, datetime.now().isoformat()])
+            pending_metrics.append({
+                "episode": episode_counter[0],
+                "total_reward": total_r,
+                "mean_all": mean_all,
+                "mean_10": mean_10,
+                "best": best_reward[0],
+            })
+
+        if not is_main_process:
+            return
+
         with open(reward_log_path, "a", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow([episode_counter[0], total_r, datetime.now().isoformat()])
+            writer.writerows(pending_rows)
 
-        n = len(all_rewards)
-        mean_all = sum(all_rewards) / n
-        last10 = all_rewards[-10:]
-        mean_10 = sum(last10) / len(last10)
-        best = max(all_rewards)
+        for metric in pending_metrics:
+            logger.info(
+                "Episode %s: reward=%.2f | mean=%.2f, mean(10)=%.2f, best=%.2f",
+                metric["episode"],
+                metric["total_reward"],
+                metric["mean_all"],
+                metric["mean_10"],
+                metric["best"],
+            )
 
-        logger.info(
-            f"Episode {episode_counter[0]}: reward={total_r:.2f} | "
-            f"mean={mean_all:.2f}, mean(10)={mean_10:.2f}, best={best:.2f}"
-        )
-
-        # Log per-episode metrics to W&B for real-time visibility
+        # Log per-episode metrics to W&B for real-time visibility.
+        # Only the main rank owns the run and the global episode index.
         try:
             import wandb
             if wandb.run is not None:
-                wandb.log({
-                    "episode/number": episode_counter[0],
-                    "episode/total_reward": total_r,
-                    "episode/mean_reward": mean_all,
-                    "episode/mean_reward_10": mean_10,
-                    "episode/resolved": 1.0 if total_r > 0 else 0.0,
-                })
+                for metric in pending_metrics:
+                    wandb.log({
+                        "episode/number": metric["episode"],
+                        "episode/total_reward": metric["total_reward"],
+                        "episode/mean_reward": metric["mean_all"],
+                        "episode/mean_reward_10": metric["mean_10"],
+                        "episode/resolved": 1.0 if metric["total_reward"] > 0 else 0.0,
+                    })
         except Exception:
             pass
 
@@ -885,6 +1116,8 @@ def main() -> None:
                 system_prompt=SYSTEM_PROMPT,
                 max_turns=args.max_turns,
                 max_prompt_tokens=args.max_prompt_tokens,
+                max_episode_tokens=args.max_episode_tokens,
+                rollout_chat_template=rollout_chat_template,
             )
 
         # Parallel episodes across env workers, in batches of num_workers.
@@ -904,13 +1137,15 @@ def main() -> None:
         episode_prompt_ids: list[list[int]] = []
         episode_completion_ids: list[list[int]] = []
         episode_logprobs: list[list[float]] = []
+        episode_env_masks: list[list[int]] = []
         total_rewards: list[float] = []
         for episode in episodes:
             episode_prompt_ids.append(episode["prompt_ids"])
             episode_completion_ids.append(episode["completion_ids"])
             episode_logprobs.append(episode["logprobs"])
+            episode_env_masks.append(episode["env_mask"])
             total_rewards.append(episode["total_reward"])
-            _log_episode(episode["total_reward"])
+        _log_episodes(total_rewards)
 
         # Free cached GPU memory before backward pass to reduce OOM risk.
         # Rollouts allocate temporary tensors that PyTorch caches but doesn't need.
@@ -921,6 +1156,7 @@ def main() -> None:
             "prompt_ids": episode_prompt_ids,
             "completion_ids": episode_completion_ids,
             "logprobs": episode_logprobs,
+            "env_mask": episode_env_masks,
             "total_reward": total_rewards,
         }
 
@@ -965,13 +1201,14 @@ def main() -> None:
     # TRL's trainer owns the global wandb step (increases every gradient step),
     # so episode/* metrics must use their own step axis to avoid being rejected
     # as "less than current step".
-    try:
-        import wandb
-        if wandb.run is not None:
-            wandb.define_metric("episode/number")
-            wandb.define_metric("episode/*", step_metric="episode/number")
-    except Exception:
-        pass
+    if is_main_process:
+        try:
+            import wandb
+            if wandb.run is not None:
+                wandb.define_metric("episode/number")
+                wandb.define_metric("episode/*", step_metric="episode/number")
+        except Exception:
+            pass
 
     logger.info("Starting GRPO training...")
     logger.info(f"Using {args.num_generations} rollouts per episode")
@@ -987,21 +1224,25 @@ def main() -> None:
 
         # Always generate the reward plot — even if training was interrupted.
         # CSV is written incrementally so we always have data.
-        try:
-            plot_rewards(reward_log_path, output_dir / "reward_plot.png")
-        except Exception as e:
-            logger.warning(f"Could not generate reward plot: {e}")
+        if is_main_process:
+            try:
+                plot_rewards(reward_log_path, output_dir / "reward_plot.png")
+            except Exception as e:
+                logger.warning(f"Could not generate reward plot: {e}")
 
     # ---- Save ----
     trainer.save_model(str(output_dir))
-    logger.info(f"Model saved to {output_dir}")
-    logger.info(f"Reward log: {reward_log_path}")
+    if is_main_process:
+        logger.info(f"Model saved to {output_dir}")
+        logger.info(f"Reward log: {reward_log_path}")
 
     if args.push_to_hub and args.hub_repo:
         trainer.push_to_hub()
-        logger.info(f"Model pushed to https://huggingface.co/{args.hub_repo}")
+        if is_main_process:
+            logger.info(f"Model pushed to https://huggingface.co/{args.hub_repo}")
 
-    logger.info("Done!")
+    if is_main_process:
+        logger.info("Done!")
 
 
 if __name__ == "__main__":

@@ -14,8 +14,10 @@
 set -euo pipefail
 
 NUM_WORKERS=${1:-16}
+SESSION_NAME=${SESSION_NAME:-sre-opt}
 
-# Warmstart from latest DDP checkpoint if available
+# Restart from base Qwen unless a checkpoint is set explicitly.
+# The dead FSDP rollout should not be used as a warmstart.
 CKPT=""
 if [ -n "$CKPT" ] && [ -f "$CKPT/config.json" ]; then
   MODEL_ID="$CKPT"
@@ -41,23 +43,34 @@ echo "=========================================="
 cd ~/kube-sre-gym
 source .venv/bin/activate
 
-# Kill existing
-tmux kill-session -t sre-opt 2>/dev/null || true
-tmux kill-server 2>/dev/null || true
+# Kill only the launcher's own tmux session; leave unrelated sessions alone.
+tmux kill-session -t "${SESSION_NAME}" 2>/dev/null || true
 sleep 1
 pkill -9 -f "vllm\|uvicorn server.app\|train.py\|torchrun\|accelerate" 2>/dev/null || true
 sleep 3
 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | xargs -r kill -9 2>/dev/null || true
 sleep 2
 
-tmux new-session -d -s sre-opt -n "monitor" \
+tmux new-session -d -s "${SESSION_NAME}" -n "monitor" \
     "watch -n 5 'nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader; echo; grep \"Episode\" /tmp/train.log 2>/dev/null | tail -5'"
+
+tmux set-environment -t "${SESSION_NAME}" WANDB_PROJECT "kube-sre-gym"
+if [ -n "${WANDB_API_KEY:-}" ]; then
+    tmux set-environment -t "${SESSION_NAME}" WANDB_API_KEY "${WANDB_API_KEY}"
+else
+    tmux set-environment -t "${SESSION_NAME}" -u WANDB_API_KEY 2>/dev/null || true
+fi
+if [ -n "${WANDB_MODE:-}" ]; then
+    tmux set-environment -t "${SESSION_NAME}" WANDB_MODE "${WANDB_MODE}"
+else
+    tmux set-environment -t "${SESSION_NAME}" -u WANDB_MODE 2>/dev/null || true
+fi
 
 # ---- Step 1: Judge vLLM on GPUs 6-7 (TP=2) ----
 echo "[1/3] Starting judge vLLM (GPUs 6-7, TP=2)..."
 echo "  Judge config: model=${JUDGE_MODEL} max_model_len=${JUDGE_MAX_MODEL_LEN}"
 > /tmp/judge_vllm.log
-tmux new-window -t sre-opt -n "judge-vllm" \
+tmux new-window -t "${SESSION_NAME}" -n "judge-vllm" \
     "source ~/judge-venv/bin/activate && \
      CUDA_VISIBLE_DEVICES=6,7 python -m vllm.entrypoints.openai.api_server \
        --model ${JUDGE_MODEL} \
@@ -87,7 +100,7 @@ echo "[2/3] Starting ${NUM_WORKERS} env workers..."
 for i in $(seq 0 $((NUM_WORKERS - 1))); do
     PORT=$((BASE_ENV_PORT + i))
     > /tmp/openenv_${i}.log
-    tmux new-window -t sre-opt -n "env-${i}" \
+    tmux new-window -t "${SESSION_NAME}" -n "env-${i}" \
         "cd ~/kube-sre-gym && source .venv/bin/activate && \
          export WORKER_ID=${i} && \
          export GYM_MODE=standard && \
@@ -121,11 +134,8 @@ fi
 
 echo "[3/3] Starting FSDP2 colocate training (GPUs 0-5)..."
 > /tmp/train.log
-tmux new-window -t sre-opt -n "train" \
+tmux new-window -t "${SESSION_NAME}" -n "train" \
     "cd ~/kube-sre-gym && source .venv/bin/activate && \
-     export WANDB_API_KEY=${WANDB_API_KEY:-} && \
-     export WANDB_PROJECT=kube-sre-gym && \
-     ${WANDB_MODE:+export WANDB_MODE=${WANDB_MODE} &&} \
      export TORCH_NCCL_ENABLE_MONITORING=0 && \
      export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200 && \
      export NCCL_P2P_DISABLE=0 && \
@@ -143,19 +153,24 @@ tmux new-window -t sre-opt -n "train" \
        --vllm-mode colocate \
        --vllm-gpu-memory-utilization 0.35 \
        --max-prompt-tokens 2048 \
+       --max-episode-tokens 12288 \
        --max-new-tokens 256 \
+       --max-turns 12 \
        --temperature 1.3 \
        --report-to ${REPORT_TO} \
        2>&1 | tee /tmp/train.log; exec bash"
 
+tmux set-environment -t "${SESSION_NAME}" -u WANDB_API_KEY 2>/dev/null || true
+tmux set-environment -t "${SESSION_NAME}" -u WANDB_MODE 2>/dev/null || true
+
 echo ""
 echo "=========================================="
-echo "All launched in tmux 'sre-opt'"
+echo "All launched in tmux '${SESSION_NAME}'"
 echo ""
 echo "  GPUs 0-5: Training + generation (FSDP2 colocate)"
 echo "  GPUs 6-7: Judge (${JUDGE_MODEL}, TP=2)"
 echo "  ${NUM_WORKERS} env workers (ports ${BASE_ENV_PORT}-$((BASE_ENV_PORT+NUM_WORKERS-1)))"
 echo ""
-echo "  tmux attach -t sre-opt"
+echo "  tmux attach -t ${SESSION_NAME}"
 echo "  tail -f /tmp/train.log"
 echo "=========================================="
