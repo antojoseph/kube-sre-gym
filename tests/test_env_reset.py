@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server.k8s_backend as k8s_backend_module
 from server.app import configure_logging
 from server.base_manifest_registry import BaseManifestRegistry, NamespaceResources
+from server.constants import HEALTHY_STATE
 from server.k8s_backend import K8sBackend, ResetResult
 from server.kube_sre_gym_environment import KubeSreGymEnvironment, ResetFailedError
 
@@ -21,12 +22,65 @@ def test_base_manifest_registry_rewrites_worker_namespace_and_keeps_single_conta
 
     resources = registry.namespace_resources("payments-13")
     gateway = resources.deployments["payment-gateway"]
+    payment_worker = resources.deployments["payment-worker"]
 
     assert gateway["metadata"]["namespace"] == "payments-13"
     assert [c["name"] for c in gateway["spec"]["template"]["spec"]["containers"]] == [
         "payment-gateway"
     ]
+    worker_env = {
+        entry["name"]: entry["value"]
+        for entry in payment_worker["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert worker_env["DATABASE_URL"] == (
+        "postgres://payments_user:payments_pass@payment-db.payments-13.svc.cluster.local:5432/payments"
+    )
     assert registry.expected_ready_replicas("payments-13") == 4
+
+
+def test_base_manifests_match_healthy_state_for_managed_deployments():
+    registry = BaseManifestRegistry(Path(__file__).resolve().parents[1] / "sample_app")
+
+    def normalize_probe(probe):
+        if probe is None:
+            return None
+        if "type" in probe:
+            return probe
+        return {"type": "http", "path": probe["path"], "port": probe["port"]}
+
+    def manifest_probe(container, key):
+        probe = container.get(key)
+        if not probe:
+            return None
+        if "httpGet" in probe:
+            return {
+                "type": "http",
+                "path": probe["httpGet"]["path"],
+                "port": probe["httpGet"]["port"],
+            }
+        if "exec" in probe:
+            return {
+                "type": "exec",
+                "command": probe["exec"]["command"],
+            }
+        return probe
+
+    for namespace in registry.base_namespaces:
+        resources = registry.namespace_resources(namespace)
+        for deployment_name, deployment in resources.deployments.items():
+            container = deployment["spec"]["template"]["spec"]["containers"][0]
+            expected = HEALTHY_STATE[namespace][deployment_name]
+            env = {
+                entry["name"]: entry["value"]
+                for entry in container.get("env", [])
+            }
+            assert deployment["spec"]["replicas"] == expected["replicas"]
+            assert container["image"] == expected["image"]
+            assert container["resources"]["requests"] == expected["requests"]
+            assert container["resources"]["limits"]["memory"] == expected["memory_limit"]
+            assert env == expected["env"]
+            assert manifest_probe(container, "livenessProbe") == normalize_probe(expected["liveness_probe"])
+            assert manifest_probe(container, "readinessProbe") == normalize_probe(expected["readiness_probe"])
 
 
 def test_wait_for_reset_readiness_returns_structured_failure(monkeypatch):
@@ -77,8 +131,8 @@ def test_wait_for_reset_readiness_uses_deployment_status_not_namespace_pods(monk
                 "selector": {"app": "payment-gateway"},
                 "desired": 2,
                 "updated": 2,
-                "ready": 2,
-                "available": 2,
+                "ready": 3,
+                "available": 3,
                 "generation": 7,
                 "observed_generation": 7,
             },
@@ -158,6 +212,50 @@ def test_restore_namespace_resources_replaces_extra_containers_and_skips_rollout
     ]
 
 
+def test_replace_deployment_from_manifest_retries_on_conflict(monkeypatch):
+    canonical_deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "payment-gateway", "namespace": "payments"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app": "payment-gateway"}},
+            "template": {
+                "metadata": {"labels": {"app": "payment-gateway"}},
+                "spec": {"containers": [{"name": "payment-gateway", "image": "nginx:1.25"}]},
+            },
+        },
+    }
+
+    class FakeAppsV1:
+        def __init__(self):
+            self.read_calls = 0
+            self.replace_calls = 0
+
+        def read_namespaced_deployment(self, name, namespace):
+            self.read_calls += 1
+            return SimpleNamespace(metadata=SimpleNamespace(resource_version=str(self.read_calls)))
+
+        def create_namespaced_deployment(self, namespace, body):
+            raise AssertionError("create should not be called for an existing deployment")
+
+        def replace_namespaced_deployment(self, name, namespace, body):
+            self.replace_calls += 1
+            if self.replace_calls == 1:
+                raise k8s_backend_module.ApiException(status=409, reason="Conflict")
+            self.replaced = (name, namespace, body)
+
+    backend = K8sBackend.__new__(K8sBackend)
+    backend.apps_v1 = FakeAppsV1()
+    monkeypatch.setattr(k8s_backend_module.time, "sleep", lambda _: None)
+
+    backend._replace_deployment_from_manifest("payments", canonical_deployment)
+
+    assert backend.apps_v1.read_calls == 2
+    assert backend.apps_v1.replace_calls == 2
+    assert backend.apps_v1.replaced[2]["metadata"]["resourceVersion"] == "2"
+
+
 def test_replace_service_from_manifest_preserves_cluster_ip():
     canonical_service = {
         "apiVersion": "v1",
@@ -203,6 +301,75 @@ def test_replace_service_from_manifest_preserves_cluster_ip():
     assert body["metadata"]["resourceVersion"] == "11"
     assert body["spec"]["clusterIP"] == "10.0.0.1"
     assert body["spec"]["clusterIPs"] == ["10.0.0.1"]
+
+
+def test_recreate_namespace_deployments_recycles_matching_pods():
+    canonical_deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "payment-gateway", "namespace": "payments"},
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app": "payment-gateway"}},
+            "template": {
+                "metadata": {"labels": {"app": "payment-gateway"}},
+                "spec": {"containers": [{"name": "payment-gateway", "image": "nginx:1.25"}]},
+            },
+        },
+    }
+
+    class FakeCoreV1:
+        def __init__(self):
+            self.selectors = []
+            self.deleted_pods = []
+
+        def list_namespaced_pod(self, namespace, label_selector=None):
+            self.selectors.append((namespace, label_selector))
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(metadata=SimpleNamespace(name="payment-gateway-old-0")),
+                    SimpleNamespace(metadata=SimpleNamespace(name="payment-gateway-old-1")),
+                ]
+            )
+
+        def delete_namespaced_pod(self, name, namespace, body=None, grace_period_seconds=None):
+            self.deleted_pods.append(
+                (
+                    name,
+                    namespace,
+                    grace_period_seconds,
+                    getattr(body, "grace_period_seconds", None),
+                )
+            )
+
+    class FakeAppsV1:
+        def __init__(self):
+            self.replaced = []
+
+        def read_namespaced_deployment(self, name, namespace):
+            return SimpleNamespace(metadata=SimpleNamespace(resource_version="9"))
+
+        def replace_namespaced_deployment(self, name, namespace, body):
+            self.replaced.append((name, namespace, body))
+
+    backend = K8sBackend.__new__(K8sBackend)
+    backend.base_registry = SimpleNamespace(
+        namespace_resources=lambda namespace: NamespaceResources(
+            deployments={"payment-gateway": canonical_deployment},
+            services={},
+        )
+    )
+    backend.v1 = FakeCoreV1()
+    backend.apps_v1 = FakeAppsV1()
+
+    backend._recreate_namespace_deployments("payments")
+
+    assert backend.apps_v1.replaced[0][1] == "payments"
+    assert backend.v1.selectors == [("payments", "app=payment-gateway")]
+    assert backend.v1.deleted_pods == [
+        ("payment-gateway-old-0", "payments", 0, 0),
+        ("payment-gateway-old-1", "payments", 0, 0),
+    ]
 
 
 def test_ensure_worker_namespaces_bootstraps_missing_services_and_deployments():

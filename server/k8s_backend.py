@@ -19,6 +19,7 @@ from .base_manifest_registry import BaseManifestRegistry
 from .constants import APP_NAMESPACES, RESET_POLL_INTERVAL, RESET_MAX_POLLS, INJECTED_TAINT_KEY, WORKER_ID
 from .k8s_commands import CommandHandler, _pod_status
 from .k8s_injectors import FailureInjector
+from .worker_namespace import rewrite_worker_command
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,7 @@ class K8sBackend:
 
     def execute(self, command: str) -> str:
         """Parse and execute a kubectl-style command on the real cluster."""
-        cmd = command.strip()
+        cmd = rewrite_worker_command(command.strip())
         if cmd.startswith("kubectl "):
             cmd = cmd[8:]
 
@@ -194,8 +195,10 @@ class K8sBackend:
             if skip:
                 skip = False
                 continue
-            if p == "-n":
+            if p in ("-n", "--namespace"):
                 skip = True
+                continue
+            if p.startswith("--namespace="):
                 continue
             if p in ("--all-namespaces", "-A"):
                 continue
@@ -250,19 +253,34 @@ class K8sBackend:
 
     def _replace_deployment_from_manifest(self, namespace: str, deployment_body: dict) -> None:
         deploy_name = deployment_body["metadata"]["name"]
-        try:
-            live_deployment = self.apps_v1.read_namespaced_deployment(deploy_name, namespace)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            self.apps_v1.create_namespaced_deployment(namespace, deployment_body)
-            logger.info("Created deployment '%s' in %s", deploy_name, namespace)
-            return
+        for attempt in range(5):
+            try:
+                live_deployment = self.apps_v1.read_namespaced_deployment(deploy_name, namespace)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                self.apps_v1.create_namespaced_deployment(namespace, deployment_body)
+                logger.info("Created deployment '%s' in %s", deploy_name, namespace)
+                return
 
-        body = copy.deepcopy(deployment_body)
-        body.setdefault("metadata", {})["resourceVersion"] = live_deployment.metadata.resource_version
-        self.apps_v1.replace_namespaced_deployment(deploy_name, namespace, body)
-        logger.info("Restored deployment '%s' in %s from base manifest", deploy_name, namespace)
+            body = copy.deepcopy(deployment_body)
+            body.setdefault("metadata", {})["resourceVersion"] = live_deployment.metadata.resource_version
+            try:
+                self.apps_v1.replace_namespaced_deployment(deploy_name, namespace, body)
+                logger.info("Restored deployment '%s' in %s from base manifest", deploy_name, namespace)
+                return
+            except ApiException as exc:
+                if exc.status != 409 or attempt == 4:
+                    raise
+                delay = 0.1 * (attempt + 1)
+                logger.info(
+                    "Retrying deployment restore for '%s' in %s after 409 conflict (attempt %s/5, sleep=%.1fs)",
+                    deploy_name,
+                    namespace,
+                    attempt + 2,
+                    delay,
+                )
+                time.sleep(delay)
 
     def _replace_service_from_manifest(self, namespace: str, service_body: dict) -> None:
         service_name = service_body["metadata"]["name"]
@@ -314,44 +332,54 @@ class K8sBackend:
         for deployment_body in resources.deployments.values():
             self._replace_deployment_from_manifest(namespace, deployment_body)
 
-    def _delete_managed_deployment(self, namespace: str, deployment_name: str) -> None:
-        try:
-            self.apps_v1.delete_namespaced_deployment(
-                deployment_name,
-                namespace,
-                body=client.V1DeleteOptions(propagation_policy="Foreground"),
-            )
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
+    def _recycle_deployment_pods(self, namespace: str, deployment_body: dict) -> None:
+        deploy_name = deployment_body["metadata"]["name"]
+        selector = deployment_body.get("spec", {}).get("selector", {}).get("matchLabels", {})
+        if not selector:
             return
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            try:
-                self.apps_v1.read_namespaced_deployment(deployment_name, namespace)
-            except ApiException as exc:
-                if exc.status == 404:
-                    logger.info("Deleted deployment '%s' in %s", deployment_name, namespace)
-                    return
-                raise
-            time.sleep(1)
+        try:
+            pods = self.v1.list_namespaced_pod(
+                namespace,
+                label_selector=self._label_selector(selector),
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
 
-        logger.warning(
-            "Timed out waiting for deployment '%s' deletion in %s; continuing with canonical restore",
-            deployment_name,
-            namespace,
-        )
+        deleted = 0
+        delete_options = client.V1DeleteOptions(grace_period_seconds=0)
+        for pod in pods.items:
+            try:
+                self.v1.delete_namespaced_pod(
+                    pod.metadata.name,
+                    namespace,
+                    body=delete_options,
+                    grace_period_seconds=0,
+                )
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                deleted += 1
+
+        if deleted:
+            logger.info(
+                "Recycled %s pods for deployment '%s' in %s",
+                deleted,
+                deploy_name,
+                namespace,
+            )
 
     def _recreate_namespace_deployments(self, namespace: str) -> None:
         resources = self.base_registry.namespace_resources(namespace)
-        for deployment_name in resources.deployments:
-            self._delete_managed_deployment(namespace, deployment_name)
-
         for service_body in resources.services.values():
             self._replace_service_from_manifest(namespace, service_body)
         for deployment_body in resources.deployments.values():
             self._replace_deployment_from_manifest(namespace, deployment_body)
+        for deployment_body in resources.deployments.values():
+            self._recycle_deployment_pods(namespace, deployment_body)
 
     def _collect_reset_deployment_readiness(self, reset_namespaces: list[str]) -> dict:
         readiness = {}
@@ -439,8 +467,8 @@ class K8sBackend:
                 healthy = (
                     observed_generation >= generation
                     and updated == desired
-                    and ready == desired
-                    and available == desired
+                    and ready >= desired
+                    and available >= desired
                 )
                 if healthy:
                     continue
@@ -577,8 +605,10 @@ class K8sBackend:
     @staticmethod
     def _parse_namespace(parts: list[str]) -> str | None:
         for i, p in enumerate(parts):
-            if p == "-n" and i + 1 < len(parts):
+            if p in ("-n", "--namespace") and i + 1 < len(parts):
                 return parts[i + 1]
+            if p.startswith("--namespace="):
+                return p.split("=", 1)[1]
         if "--all-namespaces" in parts or "-A" in parts:
             return "__all__"
         return None

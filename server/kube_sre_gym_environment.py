@@ -28,12 +28,17 @@ from .scenario_generator import ScenarioGenerator
 from .curriculum import CurriculumController
 from .judge import LLMJudge, AdversarialJudge
 from .adversarial_designer import AdversarialDesigner
+from .worker_namespace import extract_command_namespace, rewrite_worker_command
 
 logger = logging.getLogger(__name__)
 
 
 class ResetFailedError(RuntimeError):
     """Raised when the backend cannot restore a healthy base cluster."""
+
+
+class InjectionFailedError(RuntimeError):
+    """Raised when a scenario injects but never becomes observable."""
 
 
 class KubeSreGymEnvironment(Environment):
@@ -69,6 +74,7 @@ class KubeSreGymEnvironment(Environment):
             self._base_max_steps = int(os.environ.get("MAX_STEPS", str(MAX_STEPS)))
             self.max_steps = self._base_max_steps
             self.history = []
+            self._fault_visible = False
             self._state = KubeSreGymState(episode_id=str(uuid4()), step_count=0)
 
             # Always initialize both paths — curriculum may switch mid-training
@@ -90,6 +96,9 @@ class KubeSreGymEnvironment(Environment):
         logger.info("reset() called — resetting cluster...")
         try:
             return self._do_reset()
+        except (ResetFailedError, InjectionFailedError) as e:
+            logger.warning("reset() failed: %s", e)
+            raise
         except Exception as e:
             logger.error(f"FATAL: reset() failed: {e}", exc_info=True)
             raise
@@ -115,6 +124,7 @@ class KubeSreGymEnvironment(Environment):
 
         # Step 1: Deploy clean healthy cluster (base manifests only)
         self._reset_cluster()
+        self._fault_visible = False
 
         skill_profile = self.curriculum.get_skill_profile()
         difficulty = self.curriculum.get_difficulty()
@@ -129,11 +139,11 @@ class KubeSreGymEnvironment(Environment):
                         f"adversarial mode (difficulty={difficulty:.2f}, "
                         f"weak_spots={self.curriculum.get_weak_spots()})")
             self.scenario = self.designer.design(skill_profile, difficulty)
-            self.designer.inject(self.scenario)
+            self._inject_current_scenario(use_adversarial=True)
             if getattr(self.scenario, '_inject_success_count', 0) == 0:
                 logger.warning("LLM scenario injection failed — using fallback")
                 self.scenario = self.designer._fallback_scenario(difficulty)
-                self.designer.inject(self.scenario)
+                self._inject_current_scenario(use_adversarial=True)
             # Switch to stricter judge for adversarial
             if not isinstance(self.judge, AdversarialJudge):
                 self.judge = AdversarialJudge(LLMClient())
@@ -147,10 +157,22 @@ class KubeSreGymEnvironment(Environment):
             self.scenario = self.generator.generate(
                 skill_profile, difficulty, fault_type_hint=fault_type
             )
-            self.backend.inject_failure(self.scenario.failure_type, self.scenario.params)
+            self._inject_current_scenario(use_adversarial=False)
 
         # Step 3: Wait for fault to actually manifest before snapshotting
-        self._wait_for_fault_visible()
+        self._fault_visible = self._wait_for_fault_visible()
+        if not self._fault_visible:
+            logger.warning(
+                "Fault '%s' did not become visible after initial injection; retrying injection once",
+                self.scenario.failure_type,
+            )
+            self._inject_current_scenario(use_adversarial=use_adversarial)
+            self._fault_visible = self._wait_for_fault_visible()
+        if not self._fault_visible:
+            raise InjectionFailedError(
+                f"INJECTION_FAILED: fault '{self.scenario.failure_type}' in namespace "
+                f"'{self.scenario.namespace}' never became visible"
+            )
 
         # Scale max steps with difficulty — harder scenarios need more investigation
         # Easy (0.15): 15 steps, Hard (0.80): 20 steps, Expert (0.95): 25 steps
@@ -235,8 +257,31 @@ class KubeSreGymEnvironment(Environment):
 
         return "\n\n".join(sections)
 
-    def _wait_for_fault_visible(self):
-        """Poll until at least one pod in the affected namespace shows unhealthy status."""
+    def _inject_current_scenario(self, use_adversarial: bool) -> None:
+        if use_adversarial:
+            self.designer.inject(self.scenario)
+        else:
+            self.backend.inject_failure(self.scenario.failure_type, self.scenario.params)
+
+    @staticmethod
+    def _fault_matches_visibility_signal(fault_type: str, info: dict) -> bool:
+        status = info.get("status", "")
+        ready = info.get("ready", True)
+        restarts = int(info.get("restarts", 0) or 0)
+        oom_killed = bool(info.get("oom_killed", False))
+
+        if fault_type == "readiness_probe":
+            return status == "Running" and not ready
+        if fault_type == "oom_kill":
+            return oom_killed or restarts > 0 or status not in ("Running", "Completed")
+        if fault_type in {"crashloop", "bad_config", "liveness_kill"}:
+            return restarts > 0 or status not in ("Running", "Completed")
+        if fault_type in {"image_pull", "stuck_rollout", "pending_resources", "node_taint"}:
+            return status not in ("Running", "Completed")
+        return status not in ("Running", "Completed")
+
+    def _wait_for_fault_visible(self) -> bool:
+        """Poll until the injected fault is observable in the affected namespace."""
         fault_type = self.scenario.failure_type if self.scenario else ""
         affected_ns = self.scenario.namespace if self.scenario else None
 
@@ -244,7 +289,7 @@ class KubeSreGymEnvironment(Environment):
         # scale_zero removes all pods — check for 0 pods instead of unhealthy
         if fault_type in ("resource_quota", "scale_zero", "adversarial"):
             time.sleep(3)
-            return
+            return True
 
         for i in range(INJECT_VISIBILITY_MAX_POLLS):
             health = self.backend.check_health_detailed()
@@ -254,50 +299,87 @@ class KubeSreGymEnvironment(Environment):
             else:
                 check_health = health
 
-            if fault_type == "readiness_probe":
-                # For readiness probe faults, pods are Running but not Ready
-                not_ready = [
-                    f"{ns}/{pod}"
-                    for ns, pods in check_health.items()
-                    for pod, info in pods.items()
-                    if info["status"] == "Running" and not info.get("ready", True)
-                ]
-                if not_ready:
-                    logger.info(f"Readiness fault visible after {i + 1} polls: {not_ready[:3]}")
-                    return
-            else:
-                unhealthy = [
-                    f"{ns}/{pod}"
-                    for ns, pods in check_health.items()
-                    for pod, info in pods.items()
-                    if info["status"] not in ("Running", "Completed")
-                ]
-                if unhealthy:
-                    logger.info(f"Fault visible after {i + 1} polls: {unhealthy[:3]}")
-                    return
+            visible = [
+                f"{ns}/{pod}"
+                for ns, pods in check_health.items()
+                for pod, info in pods.items()
+                if self._fault_matches_visibility_signal(fault_type, info)
+            ]
+            if visible:
+                logger.info("Fault visible after %s polls: %s", i + 1, visible[:3])
+                return True
             time.sleep(INJECT_VISIBILITY_INTERVAL)
 
         logger.warning(
             f"Fault '{fault_type}' not visible after {INJECT_VISIBILITY_MAX_POLLS} polls "
-            f"({INJECT_VISIBILITY_MAX_POLLS * INJECT_VISIBILITY_INTERVAL}s) — proceeding anyway"
+            f"({INJECT_VISIBILITY_MAX_POLLS * INJECT_VISIBILITY_INTERVAL}s)"
         )
+        return False
+
+    @staticmethod
+    def _command_failed(output: str) -> bool:
+        failure_prefixes = (
+            "error:",
+            "Error:",
+            "ERROR:",
+            "BLOCKED:",
+            "Fix submitted but no kubectl command found.",
+        )
+        if not output:
+            return False
+        if output.startswith(failure_prefixes):
+            return True
+        return "Error from server (" in output
+
+    def _deterministic_step_feedback(
+        self,
+        *,
+        command: str,
+        output: str,
+        is_mutating: bool,
+    ) -> tuple[float, str] | None:
+        if output.startswith("BLOCKED:"):
+            return -0.5, "Command blocked — repeated too many times."
+        if output.startswith("Fix submitted but no kubectl command found."):
+            return -0.4, "Fix format invalid — submit exactly one kubectl command."
+        if output.startswith("error: only kubectl commands"):
+            return -0.4, "Unsupported action format — submit a kubectl command or diagnose: line."
+        if output.startswith("error: unknown command"):
+            return -0.4, "Unsupported kubectl verb — use one of the supported kubectl commands."
+        if "Error from server (NotFound)" in output:
+            return -0.35, "Resource not found — check the namespace and object name."
+        if is_mutating and self._command_failed(output):
+            return -0.4, "Fix command failed at the Kubernetes API."
+        return None
+
+    def _latest_successful_mutating_entry(self, pending_entry: dict | None = None) -> dict | None:
+        entries = list(self.history)
+        if pending_entry is not None:
+            entries.append(pending_entry)
+        for entry in reversed(entries):
+            if entry.get("mutating") and entry.get("command_succeeded"):
+                return entry
+        return None
 
     def step(self, action: KubeSreGymAction) -> KubeSreGymObservation:
         self._step_count += 1
         self._state.step_count = self._step_count
-        logger.info(f"  Step {self._step_count}/{self.max_steps}: {action.command}")
+        raw_cmd = action.command.strip()
+        canonical_cmd = rewrite_worker_command(raw_cmd)
+        logger.info(f"  Step {self._step_count}/{self.max_steps}: {canonical_cmd}")
+        if canonical_cmd != raw_cmd:
+            logger.info("    -> canonicalized from: %s", raw_cmd)
 
         # Strip "fix:" or "diagnose:" prefix before executing
-        raw_cmd = action.command.strip()
-        is_fix = raw_cmd.lower().startswith("fix:")
-        is_diagnose = raw_cmd.lower().startswith("diagnose:")
+        is_fix = canonical_cmd.lower().startswith("fix:")
+        is_diagnose = canonical_cmd.lower().startswith("diagnose:")
 
         if is_fix:
-            exec_cmd = raw_cmd[4:].strip()
+            exec_cmd = canonical_cmd[4:].strip()
         elif is_diagnose:
-            exec_cmd = raw_cmd[9:].strip()
+            exec_cmd = canonical_cmd[9:].strip()
         else:
-            exec_cmd = raw_cmd
+            exec_cmd = canonical_cmd
 
         # Detect mutation commands as implicit fixes even without "fix:" prefix
         # This ensures the post-fix health check runs when the agent applies a fix
@@ -305,7 +387,8 @@ class KubeSreGymEnvironment(Environment):
                               "kubectl rollout restart", "kubectl rollout undo",
                               "kubectl taint ", "kubectl delete networkpolicy",
                               "kubectl delete resourcequota")
-        if not is_fix and any(exec_cmd.startswith(p) for p in _MUTATION_PATTERNS):
+        is_mutating = any(exec_cmd.startswith(p) for p in _MUTATION_PATTERNS)
+        if not is_fix and is_mutating:
             is_fix = True
 
         # Execute the kubectl command (if any remains after stripping prefix)
@@ -320,8 +403,10 @@ class KubeSreGymEnvironment(Environment):
             output = "error: only kubectl commands, 'diagnose: <text>', and 'fix: kubectl <cmd>' are supported."
 
         # Penalize repeated commands — escalating penalty + circuit breaker at 3x
-        repeat_count = sum(1 for h in self.history if h["command"] == action.command)
+        repeat_count = sum(1 for h in self.history if h["command"] == canonical_cmd)
         persona = self.curriculum.get_judge_persona()
+        command_namespace = extract_command_namespace(exec_cmd if exec_cmd.startswith("kubectl") else canonical_cmd)
+        command_succeeded = not self._command_failed(output)
 
         if repeat_count >= 2:
             # Circuit breaker: block after 2 repeats, override output with hint
@@ -329,10 +414,19 @@ class KubeSreGymEnvironment(Environment):
                       "Try a different approach or check a different namespace.")
             reward = -0.5
             feedback = "Command blocked — repeated too many times."
+            command_succeeded = False
         else:
-            reward, feedback = self.judge.evaluate(
-                action.command, output, self.scenario, self.history, persona
+            deterministic_feedback = self._deterministic_step_feedback(
+                command=canonical_cmd,
+                output=output,
+                is_mutating=is_mutating,
             )
+            if deterministic_feedback is not None:
+                reward, feedback = deterministic_feedback
+            else:
+                reward, feedback = self.judge.evaluate(
+                    canonical_cmd, output, self.scenario, self.history, persona
+                )
 
         if repeat_count == 1:
             reward -= 0.3
@@ -342,6 +436,18 @@ class KubeSreGymEnvironment(Environment):
         logger.info(f"    -> reward={reward:.2f} | {feedback[:80]}")
         if output:
             logger.info(f"    -> output: {output[:120].replace(chr(10), ' ')}")
+
+        current_history_entry = {
+            "step": self._step_count,
+            "raw_command": raw_cmd,
+            "command": canonical_cmd,
+            "command_namespace": command_namespace or "",
+            "mutating": is_mutating,
+            "command_succeeded": command_succeeded,
+            "output": output[:200],
+            "reward": reward,
+            "feedback": feedback,
+        }
 
         done = False
         termination_reason = ""
@@ -408,24 +514,45 @@ class KubeSreGymEnvironment(Environment):
                 if starting_count == 0 and poll >= 3:
                     break
 
-            if all_healthy:
-                snapshot_lines = ["NAMESPACE    NAME    STATUS    RESTARTS"]
-                for ns, pods in health.items():
-                    for pname, info in pods.items():
-                        snapshot_lines.append(
-                            f"{ns}    {pname}    {info['status']}    {info['restarts']}"
+                if all_healthy:
+                    snapshot_lines = ["NAMESPACE    NAME    STATUS    RESTARTS"]
+                    for ns, pods in health.items():
+                        for pname, info in pods.items():
+                            snapshot_lines.append(
+                                f"{ns}    {pname}    {info['status']}    {info['restarts']}"
+                            )
+                    cluster_snapshot = "\n".join(snapshot_lines)
+                    latest_mutation = self._latest_successful_mutating_entry(current_history_entry)
+                    if not self._fault_visible:
+                        judge_resolved = False
+                        judge_reason = "Injected fault never became visible, so the resolution cannot be trusted."
+                    elif latest_mutation is None:
+                        judge_resolved = False
+                        judge_reason = "No successful mutating fix command was recorded."
+                    elif latest_mutation.get("command_namespace") != self.scenario.namespace:
+                        judge_resolved = False
+                        judge_reason = (
+                            f"Latest successful fix targeted namespace "
+                            f"{latest_mutation.get('command_namespace')!r}, expected {self.scenario.namespace!r}."
                         )
-                cluster_snapshot = "\n".join(snapshot_lines)
-                judge_resolved, judge_reason = self.judge.verify_resolution(
-                    self.scenario, self.history + [{"step": self._step_count,
-                     "command": action.command, "output": output[:200]}],
-                    cluster_snapshot,
-                )
-                if judge_resolved:
-                    done = True
-                    termination_reason = "resolved"
-                    difficulty = self.curriculum.get_difficulty()
-                    base_bonus = 1.0 + difficulty * 2.0
+                    elif self._command_failed(output):
+                        judge_resolved = False
+                        judge_reason = "Latest fix command returned an error."
+                    else:
+                        judge_resolved, judge_reason = self.judge.verify_resolution(
+                            self.scenario,
+                            self.history + [{
+                                "step": self._step_count,
+                                "command": canonical_cmd,
+                                "output": output[:200],
+                            }],
+                            cluster_snapshot,
+                        )
+                    if judge_resolved:
+                        done = True
+                        termination_reason = "resolved"
+                        difficulty = self.curriculum.get_difficulty()
+                        base_bonus = 1.0 + difficulty * 2.0
                     efficiency = base_bonus + 2.0 * (1.0 - self._step_count / self.max_steps)
                     reward += efficiency
                     feedback = f"Incident resolved! All pods healthy. (bonus: +{efficiency:.1f})"
@@ -443,13 +570,10 @@ class KubeSreGymEnvironment(Environment):
             reward -= raw_sum + 2.0  # net total will be -2.0
             feedback = "Timeout -- incident remains unresolved."
 
-        self.history.append({
-            "step": self._step_count,
-            "command": action.command,
-            "output": output[:200],
-            "reward": reward,
-            "feedback": feedback,
-        })
+        current_history_entry["reward"] = reward
+        current_history_entry["feedback"] = feedback
+        current_history_entry["output"] = output[:200]
+        self.history.append(current_history_entry)
 
         if done:
             # Track adversarial scenarios by name for curriculum granularity

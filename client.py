@@ -6,6 +6,11 @@ from openenv.core.client_types import StepResult
 from openenv.core import EnvClient
 
 try:
+    from .agent_prompt import worker_namespaces
+except ImportError:
+    from agent_prompt import worker_namespaces
+
+try:
     from .models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
 except ImportError:
     from models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
@@ -27,10 +32,12 @@ class KubeSreGymEnv(
         ...     print(result.observation.command_output)
     """
 
-    def __init__(self, base_url: str, **kwargs):
+    def __init__(self, base_url: str, *, worker_id: int = 0, **kwargs):
         # K8s operations + LLM calls can be slow (especially adversarial reset)
         kwargs.setdefault("message_timeout_s", 300.0)
         super().__init__(base_url=base_url, **kwargs)
+        self.worker_id = worker_id
+        self.worker_namespaces = worker_namespaces(worker_id)
 
     def _step_payload(self, action: KubeSreGymAction) -> Dict:
         return {"command": action.command}
@@ -44,6 +51,7 @@ class KubeSreGymEnv(
             steps_taken=obs_data.get("steps_taken", 0),
             max_steps=obs_data.get("max_steps", 15),
             hint=obs_data.get("hint", ""),
+            termination_reason=obs_data.get("termination_reason", ""),
             done=payload.get("done", False),
             reward=payload.get("reward"),
             metadata=obs_data.get("metadata", {}),

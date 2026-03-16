@@ -1,8 +1,10 @@
+import copy
 import json
 import logging
 import random
 from .llm_client import LLMClient
-from .constants import INJECTABLE_FAILURES, TOPOLOGY, _ns
+from .constants import INJECTABLE_FAILURES, TOPOLOGY
+from .worker_namespace import apply_worker_namespace_to_scenario
 
 try:
     from ..models import ScenarioSpec
@@ -281,10 +283,7 @@ class ScenarioGenerator:
     @staticmethod
     def _apply_ns(scenario: ScenarioSpec) -> ScenarioSpec:
         """Apply worker namespace suffix to a scenario's namespace references."""
-        scenario.namespace = _ns(scenario.namespace)
-        if "namespace" in scenario.params:
-            scenario.params["namespace"] = _ns(scenario.params["namespace"])
-        return scenario
+        return apply_worker_namespace_to_scenario(scenario)
 
     def _generate_simple(self, skill_profile: dict, difficulty: float,
                          fault_type_hint: str = None) -> ScenarioSpec:
@@ -296,7 +295,7 @@ class ScenarioGenerator:
         if fault_type_hint:
             hint_candidates = [s for s in candidates if s.failure_type == fault_type_hint]
             if hint_candidates:
-                return self._apply_ns(random.choice(hint_candidates))
+                return self._apply_ns(copy.deepcopy(random.choice(hint_candidates)))
 
         # Otherwise fall back to weak-spot targeting
         if skill_profile:
@@ -305,7 +304,7 @@ class ScenarioGenerator:
             if weak_candidates:
                 candidates = weak_candidates
 
-        return self._apply_ns(random.choice(candidates))
+        return self._apply_ns(copy.deepcopy(random.choice(candidates)))
 
     def _generate_llm(self, skill_profile: dict, difficulty: float) -> ScenarioSpec:
         weak_spots = [k for k, v in skill_profile.items() if v < 0.5] if skill_profile else []

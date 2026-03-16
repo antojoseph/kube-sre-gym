@@ -29,6 +29,11 @@ from vllm import LLM, SamplingParams
 from kube_sre_gym import KubeSreGymEnv, KubeSreGymAction
 
 try:
+    from .agent_prompt import build_system_prompt
+except ImportError:
+    from agent_prompt import build_system_prompt
+
+try:
     from .prompt_utils import strip_think_blocks
     from .rollout_transcript import (
         build_feedback_message_variants,
@@ -57,23 +62,7 @@ logger = logging.getLogger(__name__)
 # System prompt & helpers (same as train.py)
 # ============================================================
 
-SYSTEM_PROMPT = """You are a Kubernetes SRE on-call. Diagnose and fix ALL broken services in the cluster.
-
-Output ONE kubectl command per turn. No explanations, no markdown, no prefixes.
-
-WORKFLOW:
-1. kubectl get pods -A                    (discover all namespaces and find broken pods)
-2. kubectl describe pod <name> -n <ns>    (investigate WHY each pod is broken)
-3. kubectl get deployment <name> -n <ns>  (check replica count, image, config)
-4. Apply the correct fix for each broken pod:
-   OOMKilled → kubectl set resources deployment/<d> -c <c> --limits=memory=128Mi -n <ns>
-   ImagePullBackOff → kubectl set image deployment/<d> <c>=<correct-image> -n <ns>
-   CrashLoopBackOff → kubectl rollout restart deployment/<d> -n <ns>  (or fix root cause)
-   0 replicas → kubectl scale deployment/<d> --replicas=1 -n <ns>
-   Bad env var → kubectl set env deployment/<d> KEY=value -n <ns>
-5. After fixing, run kubectl get pods -A again to verify ALL pods are Running.
-
-CRITICAL: There may be 2-3 faults across DIFFERENT namespaces. You must find and fix ALL of them."""
+SYSTEM_PROMPT = build_system_prompt()
 
 
 def parse_commands(text: str) -> list[str]:
@@ -139,7 +128,7 @@ def run_episode(
     step_rewards: list[float] = []
     commands_used: list[str] = []
     conversation_history: list[dict] = []
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": build_system_prompt(getattr(env, "worker_namespaces", None))}]
     prompt_selection = choose_user_message_variant(
         tokenizer,
         messages,

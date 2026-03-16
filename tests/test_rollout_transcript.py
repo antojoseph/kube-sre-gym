@@ -113,6 +113,11 @@ class ResetFailEnv:
         raise RuntimeError("synthetic reset failure")
 
 
+class InjectionFailEnv:
+    def reset(self):
+        raise RuntimeError("INJECTION_FAILED: synthetic injection failure")
+
+
 class TimeoutEnv:
     def __init__(self):
         self.commands: list[str] = []
@@ -504,12 +509,39 @@ def test_rollout_once_returns_synthetic_reset_failed_episode(monkeypatch, tmp_pa
         rollout_chat_template=None,
     )
 
-    assert rollout["prompt_ids"] == []
-    assert rollout["completion_ids"] == []
-    assert rollout["env_mask"] == []
+    assert rollout["prompt_ids"]
+    assert rollout["completion_ids"]
+    assert rollout["env_mask"] == [0]
+    assert rollout["logprobs"] == [0.0]
     assert rollout["total_reward"] == pytest.approx(-2.0)
     assert rollout["termination_reason"] == "reset_failed"
     assert rollout["alignment_fallback_count"] == 0
+
+
+def test_rollout_once_returns_masked_injection_failed_episode(monkeypatch, tmp_path):
+    tokenizer = CharTokenizer()
+    env = InjectionFailEnv()
+    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+
+    rollout = rollout_once(
+        trainer=trainer,
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=0,
+        max_prompt_tokens=4096,
+        max_episode_tokens=4096,
+        rollout_chat_template=None,
+    )
+
+    assert rollout["prompt_ids"]
+    assert rollout["completion_ids"]
+    assert rollout["env_mask"] == [0]
+    assert rollout["logprobs"] == [0.0]
+    assert rollout["total_reward"] == pytest.approx(-1.0)
+    assert rollout["termination_reason"] == "injection_failed"
 
 
 def test_rollout_once_keeps_env_timeout_reward(monkeypatch, tmp_path):
@@ -547,47 +579,16 @@ def test_rollout_once_keeps_env_timeout_reward(monkeypatch, tmp_path):
     assert rollout["termination_reason"] == "timeout"
 
 
-def test_rollout_once_uses_env_max_steps_when_max_turns_zero(monkeypatch, tmp_path):
-    tokenizer = CharTokenizer()
-    env = NeverDoneEnv(max_steps=3)
-    trainer = SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True))
-    assistant_turns = [
-        "kubectl get pods -A",
-        "kubectl describe pod web-abc -n frontend",
-        "kubectl logs web-abc -n frontend",
-    ]
-    rollout_calls: list[str] = []
+def test_resolve_effective_max_turns_uses_assistant_safety_cap_when_max_turns_zero():
+    observation = SimpleNamespace(max_steps=3)
 
-    def fake_generate_rollout_completions(_trainer, prompts):
-        prompt_text = prompts[0]
-        call_idx = len(rollout_calls)
-        rollout_calls.append(prompt_text)
-        text = assistant_turns[call_idx]
-        completion_ids = tokenize_prompt(tokenizer, text)
-        return [{
-            "prompt_ids": tokenize_prompt(tokenizer, prompt_text),
-            "completion_ids": completion_ids,
-            "logprobs": [-0.1] * len(completion_ids),
-            "text": text,
-        }]
+    assert train._resolve_effective_max_turns(0, observation) == 11
 
-    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
-    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
 
-    rollout = rollout_once(
-        trainer=trainer,
-        env=env,
-        tokenizer=tokenizer,
-        system_prompt=SYSTEM_PROMPT,
-        max_turns=0,
-        max_prompt_tokens=4096,
-        max_episode_tokens=4096,
-        rollout_chat_template=None,
-    )
+def test_resolve_effective_max_turns_honors_explicit_turn_cap():
+    observation = SimpleNamespace(max_steps=3)
 
-    assert env.commands == assistant_turns
-    assert rollout["termination_reason"] == "trainer_turn_cap"
-    assert rollout["total_reward"] == pytest.approx(-0.5)
+    assert train._resolve_effective_max_turns(5, observation) == 5
 
 
 def test_rollout_once_uses_local_prompt_ids_when_vllm_prompt_ids_drift(monkeypatch, tmp_path, caplog):

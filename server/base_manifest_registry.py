@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from .worker_namespace import rewrite_worker_manifest_strings
+
 
 MANAGED_BASE_NAMESPACES = ("payments", "frontend", "auth")
 
@@ -29,14 +31,15 @@ class BaseManifestRegistry:
 
     def namespace_resources(self, namespace: str) -> NamespaceResources:
         base_namespace = self._resolve_base_namespace(namespace)
+        ns_suffix = "" if namespace == base_namespace else namespace[len(base_namespace):]
         resources = self._resources[base_namespace]
         return NamespaceResources(
             deployments={
-                name: self._render_resource(doc, namespace)
+                name: self._render_resource(doc, namespace, ns_suffix)
                 for name, doc in resources.deployments.items()
             },
             services={
-                name: self._render_resource(doc, namespace)
+                name: self._render_resource(doc, namespace, ns_suffix)
                 for name, doc in resources.services.items()
             },
         )
@@ -92,7 +95,7 @@ class BaseManifestRegistry:
         raise KeyError(f"Unknown managed namespace: {namespace}")
 
     @staticmethod
-    def _render_resource(manifest: dict, namespace: str) -> dict:
-        body = copy.deepcopy(manifest)
+    def _render_resource(manifest: dict, namespace: str, ns_suffix: str) -> dict:
+        body = rewrite_worker_manifest_strings(copy.deepcopy(manifest), ns_suffix)
         body.setdefault("metadata", {})["namespace"] = namespace
         return body

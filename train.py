@@ -51,6 +51,11 @@ from transformers import TrainerCallback, TrainerControl, TrainerState, Training
 from trl import GRPOConfig, GRPOTrainer
 from trl.experimental.openenv import generate_rollout_completions
 
+try:
+    from .agent_prompt import build_system_prompt
+except ImportError:
+    from agent_prompt import build_system_prompt
+
 # Requires: pip install -e ".[train]"  (from repo root)
 try:
     from kube_sre_gym import KubeSreGymEnv, KubeSreGymAction
@@ -149,67 +154,7 @@ logger = logging.getLogger(__name__)
 # System prompt
 # ============================================================
 
-SYSTEM_PROMPT = """You are a Kubernetes SRE on-call. Diagnose and fix ALL broken services.
-
-Output ONLY a single kubectl command. No explanations, no markdown, no commentary.
-
-NAMESPACES: payments, frontend, auth
-
-WORKFLOW:
-1. kubectl get pods -A                          (triage: find broken pods)
-2. kubectl describe pod <pod> -n <ns>           (investigate: find root cause)
-3. kubectl logs <pod> -n <ns>                   (check application logs)
-4+ Apply the fix matching what you found.
-
-DIAGNOSIS GUIDE — match the symptoms to the fix:
-
-  OOMKilled (exit code 137, pod restarts):
-    kubectl set resources deployment/<name> -n <ns> --limits=memory=256Mi
-
-  ImagePullBackOff / ErrImagePull:
-    kubectl set image deployment/<name> -n <ns> <container>=<correct-image>
-    Images: payment-gateway=nginx:1.25, web-app=nginx:1.25, auth-service=nginx:1.25, payment-api=python:3.11-slim, redis=redis:7
-
-  CrashLoopBackOff (exit code 1, bad command):
-    kubectl rollout restart deployment/<name> -n <ns>
-
-  CrashLoopBackOff (logs show "Liveness probe failed" in events, but app logs are clean):
-    The liveness probe is wrong, not the app. Remove or fix it:
-    kubectl patch deployment/<name> -n <ns> -p '{"spec":{"template":{"spec":{"containers":[{"name":"<container>","livenessProbe":null}]}}}}'
-
-  Running but 0/1 READY (readiness probe failing, service has no endpoints):
-    kubectl get endpoints -n <ns>              (confirm <none>)
-    kubectl patch deployment/<name> -n <ns> -p '{"spec":{"template":{"spec":{"containers":[{"name":"<container>","readinessProbe":null}]}}}}'
-
-  Pending (describe shows "Insufficient cpu" or "Insufficient memory"):
-    kubectl set resources deployment/<name> -n <ns> --requests=cpu=50m,memory=64Mi --limits=memory=256Mi
-
-  Pending (describe shows "node had taints that the pod didn't tolerate"):
-    kubectl get nodes                          (find node name)
-    kubectl describe node <node>               (find the taint)
-    kubectl taint node <node> <taint-key>:<effect>-
-
-  0/0 READY (scaled to zero):
-    kubectl scale deployment/<name> -n <ns> --replicas=N
-    Counts: payment-gateway=2, web-app=2, auth-service=2, payment-api=1, payment-worker=1, frontend-cache=1
-
-  Stuck rollout (old pods Running + new pod ImagePullBackOff, rollout not progressing):
-    kubectl rollout undo deployment/<name> -n <ns>
-
-  Bad DATABASE_URL (payment-worker CrashLoopBackOff, logs show connection error):
-    kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments
-
-  ResourceQuota blocking pods (events show "forbidden: exceeded quota"):
-    kubectl get resourcequota -n <ns>
-    kubectl delete resourcequota <name> -n <ns>
-
-AFTER each fix: kubectl get pods -A (check ALL namespaces for remaining faults)
-
-RULES:
-- You MUST attempt a fix command by step 6. Only diagnosing will FAIL the incident.
-- There may be 2-3 faults across DIFFERENT namespaces. Fix ALL of them.
-- Never repeat the same command. If it failed, try a different approach.
-- Read the describe output carefully — the root cause is always there."""
+SYSTEM_PROMPT = build_system_prompt()
 
 
 # ============================================================
@@ -226,7 +171,7 @@ def parse_args() -> argparse.Namespace:
         "--max-turns",
         type=int,
         default=0,
-        help="Max commands per episode (0 follows observation.max_steps from the environment)",
+        help="Max assistant turns per episode (0 derives a safety cap from observation.max_steps)",
     )
     parser.add_argument("--max-new-tokens", type=int, default=256, help="Max tokens per agent response")
     parser.add_argument("--max-episode-tokens", type=int, default=12288,
@@ -283,6 +228,18 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + "... (truncated)"
+
+
+def _sentinel_token_ids(tokenizer) -> list[int]:
+    for candidate in ("x", ".", " "):
+        token_ids = list(tokenizer(candidate, add_special_tokens=False)["input_ids"])
+        if token_ids:
+            return [token_ids[0]]
+    for attr in ("unk_token_id", "eos_token_id", "pad_token_id"):
+        token_id = getattr(tokenizer, attr, None)
+        if token_id is not None:
+            return [int(token_id)]
+    return [0]
 
 def format_history(
     history: list[dict],
@@ -424,10 +381,52 @@ def _write_agent_transcript(
 def _resolve_effective_max_turns(max_turns: int, observation) -> int:
     env_max_steps = int(getattr(observation, "max_steps", 0) or 0)
     if max_turns > 0:
-        return min(max_turns, env_max_steps) if env_max_steps > 0 else max_turns
+        return max_turns
     if env_max_steps > 0:
-        return env_max_steps
-    return 1
+        return max(env_max_steps * 2, env_max_steps + 8)
+    return 24
+
+
+def _turn_cap_termination_reason(max_turns: int) -> str:
+    return "trainer_turn_cap" if max_turns > 0 else "assistant_turn_safety_cap"
+
+
+def _classify_reset_failure(exc: Exception) -> str:
+    if exc.__class__.__name__ == "InjectionFailedError":
+        return "injection_failed"
+    if "INJECTION_FAILED:" in str(exc):
+        return "injection_failed"
+    return "reset_failed"
+
+
+def _normalize_rollout_episode(
+    rollout: dict[str, object],
+    *,
+    tokenizer,
+    prompt_fallback_ids: list[int] | None = None,
+) -> dict[str, object]:
+    prompt_ids = list(rollout.get("prompt_ids", []) or [])
+    completion_ids = list(rollout.get("completion_ids", []) or [])
+    logprobs = list(rollout.get("logprobs", []) or [])
+    env_mask = list(rollout.get("env_mask", []) or [])
+    sentinel_ids = _sentinel_token_ids(tokenizer)
+
+    if not prompt_ids:
+        prompt_ids = list(prompt_fallback_ids or sentinel_ids)
+    if not completion_ids:
+        completion_ids = list(sentinel_ids)
+        logprobs = [0.0] * len(completion_ids)
+        env_mask = [0] * len(completion_ids)
+    if len(logprobs) != len(completion_ids):
+        logprobs = [0.0] * len(completion_ids)
+    if len(env_mask) != len(completion_ids):
+        env_mask = [0] * len(completion_ids)
+
+    rollout["prompt_ids"] = prompt_ids
+    rollout["completion_ids"] = completion_ids
+    rollout["logprobs"] = logprobs
+    rollout["env_mask"] = env_mask
+    return rollout
 
 
 def _persist_alignment_fallback_sample(
@@ -614,12 +613,13 @@ def rollout_once(
 ) -> dict[str, object]:
     """Run one full K8s incident episode with an append-only transcript."""
     is_main_process = getattr(getattr(trainer, "accelerator", None), "is_main_process", True)
+    prompt_selection: PromptSelection | None = None
     try:
         result = env.reset()
     except Exception as exc:
         logger.warning("Episode reset failed: %s", exc)
-        total_reward = -2.0
-        termination_reason = "reset_failed"
+        termination_reason = _classify_reset_failure(exc)
+        total_reward = -1.0 if termination_reason == "injection_failed" else -2.0
         try:
             _write_agent_transcript(
                 total_reward=total_reward,
@@ -629,7 +629,7 @@ def rollout_once(
             )
         except Exception as transcript_exc:
             logger.warning("Failed to save agent transcript: %s", transcript_exc)
-        return {
+        return _normalize_rollout_episode({
             "prompt_ids": [],
             "completion_ids": [],
             "logprobs": [],
@@ -637,7 +637,7 @@ def rollout_once(
             "total_reward": total_reward,
             "termination_reason": termination_reason,
             "alignment_fallback_count": 0,
-        }
+        }, tokenizer=tokenizer)
 
     observation = result.observation
     effective_max_turns = _resolve_effective_max_turns(max_turns, observation)
@@ -878,7 +878,7 @@ def rollout_once(
                 termination_reason = "episode_token_budget"
                 break
             if _turn + 1 >= effective_max_turns:
-                termination_reason = "trainer_turn_cap"
+                termination_reason = _turn_cap_termination_reason(max_turns)
                 break
 
             prompt_selection = choose_user_message_variant(
@@ -968,7 +968,7 @@ def rollout_once(
             termination_reason = "episode_token_budget"
             break
         if _turn + 1 >= effective_max_turns:
-            termination_reason = "trainer_turn_cap"
+            termination_reason = _turn_cap_termination_reason(max_turns)
             break
 
         prompt_selection = choose_user_message_variant(
@@ -1016,9 +1016,9 @@ def rollout_once(
         elif transcript.total_tokens >= max_episode_tokens:
             termination_reason = "episode_token_budget"
         else:
-            termination_reason = "trainer_turn_cap"
+            termination_reason = _turn_cap_termination_reason(max_turns)
 
-    if termination_reason == "trainer_turn_cap":
+    if termination_reason in {"trainer_turn_cap", "assistant_turn_safety_cap"}:
         total_reward = min(accumulated_total, -0.5)
     else:
         total_reward = accumulated_total
@@ -1034,7 +1034,7 @@ def rollout_once(
     except Exception as exc:
         logger.warning("Failed to save agent transcript: %s", exc)
 
-    return {
+    return _normalize_rollout_episode({
         "prompt_ids": transcript.prompt_ids,
         "completion_ids": transcript.completion_ids,
         "logprobs": transcript.logprobs,
@@ -1042,7 +1042,7 @@ def rollout_once(
         "total_reward": total_reward,
         "termination_reason": termination_reason,
         "alignment_fallback_count": alignment_fallback_count,
-    }
+    }, tokenizer=tokenizer, prompt_fallback_ids=(prompt_selection.prompt_ids if prompt_selection else None))
 
 
 # ============================================================
@@ -1279,7 +1279,7 @@ def main() -> None:
     all_envs = []
     for i in range(args.num_env_workers):
         url = f"{base_url}:{base_port + i}"
-        all_envs.append(KubeSreGymEnv(base_url=url))
+        all_envs.append(KubeSreGymEnv(base_url=url, worker_id=i))
 
     if args.vllm_mode == "colocate":
         # Colocate: each rank runs rollout_func, partition workers
@@ -1437,6 +1437,7 @@ def main() -> None:
                         "episode/resolved": 1.0 if metric["total_reward"] > 0 else 0.0,
                         "rollout/termination_reason": metric["termination_reason"],
                         "rollout/reset_failed": 1.0 if metric["termination_reason"] == "reset_failed" else 0.0,
+                        "rollout/injection_failed": 1.0 if metric["termination_reason"] == "injection_failed" else 0.0,
                         "alignment/fallback_count": metric["alignment_fallback_count"],
                     })
         except Exception:
@@ -1453,7 +1454,7 @@ def main() -> None:
                 trainer=trainer,
                 env=worker_env,
                 tokenizer=tokenizer,
-                system_prompt=SYSTEM_PROMPT,
+                system_prompt=build_system_prompt(getattr(worker_env, "worker_namespaces", None)),
                 max_turns=args.max_turns,
                 max_prompt_tokens=args.max_prompt_tokens,
                 max_episode_tokens=args.max_episode_tokens,

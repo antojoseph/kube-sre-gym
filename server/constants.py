@@ -60,8 +60,8 @@ INJECTABLE_FAILURES = {
 #   env             — correct env vars
 #   memory_limit    — correct memory limit
 #   replicas        — correct replica count
-#   liveness_probe  — {path, port} if deployment has one, else None
-#   readiness_probe — {path, port} if deployment has one, else None
+#   liveness_probe  — normalized probe config if deployment has one, else None
+#   readiness_probe — normalized probe config if deployment has one, else None
 #   requests        — {cpu, memory} correct resource requests
 HEALTHY_STATE = {
     # NOTE: Must match sample_app/base/ manifests exactly.
@@ -80,7 +80,11 @@ HEALTHY_STATE = {
         },
         "payment-worker": {
             "container_name": "payment-worker", "image": "busybox:1.36",
-            "env": {"DATABASE_URL": "postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments"},
+            "env": {
+                "DATABASE_URL": (
+                    f"postgres://payments_user:payments_pass@payment-db.{_ns('payments')}.svc.cluster.local:5432/payments"
+                )
+            },
             "memory_limit": "64Mi", "replicas": 1,
             "liveness_probe": None,
             "readiness_probe": None,
@@ -108,8 +112,8 @@ HEALTHY_STATE = {
         },
         "frontend-cache": {
             "container_name": "redis", "image": "redis:7",
-            "env": {}, "memory_limit": "256Mi", "replicas": 1,
-            "liveness_probe": None,
+            "env": {}, "memory_limit": "128Mi", "replicas": 1,
+            "liveness_probe": {"type": "exec", "command": ["redis-cli", "ping"]},
             "readiness_probe": None,
             "requests": {"cpu": "50m", "memory": "64Mi"},
         },
