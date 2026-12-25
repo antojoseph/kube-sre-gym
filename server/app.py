@@ -85,7 +85,7 @@ def main(host: str = "0.0.0.0", port: int = 8000):
     parser.add_argument("--llm-backend", choices=("openai", "hf", "anthropic"), default=None,
                         help="Override LLM_BACKEND env var")
     parser.add_argument("--llm-model", default=None,
-                        help="Override LLM_MODEL env var (e.g. claude-sonnet-4-20250514)")
+                        help="Override LLM_MODEL env var (e.g. claude-opus-5-6)")
     parser.add_argument("--anthropic-api-key", default=None,
                         help="Anthropic API key (overrides ANTHROPIC_API_KEY env var)")
     args = parser.parse_args()

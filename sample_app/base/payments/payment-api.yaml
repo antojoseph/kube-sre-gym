@@ -9,6 +9,8 @@ metadata:
     tier: api
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: payment-api
@@ -24,8 +26,9 @@ spec:
           command: ["python", "-c"]
           args:
             - |
-              import http.server, time
-              print("payment-api: Ready, serving on port 8080")
+              import http.server, signal, sys
+              signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+              print("payment-api: Ready, serving on port 8080", flush=True)
               server = http.server.HTTPServer(('', 8080), http.server.SimpleHTTPRequestHandler)
               server.serve_forever()
           ports:

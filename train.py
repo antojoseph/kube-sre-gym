@@ -63,7 +63,14 @@ except ImportError:
     from . import KubeSreGymEnv, KubeSreGymAction
 
 try:
-    from .prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+    from .models import unresolved_reward
+    from .server.curriculum import GroupFaultPlanner
+except ImportError:
+    from models import unresolved_reward
+    from server.curriculum import GroupFaultPlanner
+
+try:
+    from .prompt_utils import apply_chat_template_without_thinking, parse_commands, strip_think_blocks
     from .rollout_transcript import (
         PromptSelection,
         RolloutTranscript,
@@ -79,7 +86,7 @@ try:
         render_assistant_history_ids,
     )
 except ImportError:
-    from prompt_utils import apply_chat_template_without_thinking, strip_think_blocks
+    from prompt_utils import apply_chat_template_without_thinking, parse_commands, strip_think_blocks
     from rollout_transcript import (
         PromptSelection,
         RolloutTranscript,
@@ -321,31 +328,6 @@ def build_bounded_prompt(
             "snapshot_chars": snapshot_chars,
             "over_budget": True,
         }
-
-
-def parse_commands(text: str) -> list[str]:
-    """Extract kubectl/diagnose/fix commands from agent response.
-
-    Returns at most 2 commands per turn to prevent the agent from spamming
-    duplicate commands in a single response. The system prompt tells the agent
-    to output one command at a time.
-    """
-    commands = []
-    seen = set()
-    for line in text.strip().split("\n"):
-        line = line.strip()
-        if line.startswith(("kubectl ", "diagnose:", "fix:")):
-            if line not in seen:
-                commands.append(line)
-                seen.add(line)
-        elif line.startswith(("- kubectl", "* kubectl", "> kubectl")):
-            cmd = line.lstrip("-*> ")
-            if cmd not in seen:
-                commands.append(cmd)
-                seen.add(cmd)
-        if len(commands) >= 2:
-            break
-    return commands
 
 
 def apply_chat_template(tokenizer, messages):
@@ -610,12 +592,13 @@ def rollout_once(
     rollout_chat_template: str | None = None,
     prompt_budget_event_counter: list[int] | None = None,
     alignment_fallback_log_path: Path | None = None,
+    reset_kwargs: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Run one full K8s incident episode with an append-only transcript."""
     is_main_process = getattr(getattr(trainer, "accelerator", None), "is_main_process", True)
     prompt_selection: PromptSelection | None = None
     try:
-        result = env.reset()
+        result = env.reset(**(reset_kwargs or {}))
     except Exception as exc:
         logger.warning("Episode reset failed: %s", exc)
         termination_reason = _classify_reset_failure(exc)
@@ -636,6 +619,7 @@ def rollout_once(
             "env_mask": [],
             "total_reward": total_reward,
             "termination_reason": termination_reason,
+            "num_steps": 0,
             "alignment_fallback_count": 0,
         }, tokenizer=tokenizer)
 
@@ -1018,8 +1002,16 @@ def rollout_once(
         else:
             termination_reason = _turn_cap_termination_reason(max_turns)
 
-    if termination_reason in {"trainer_turn_cap", "assistant_turn_safety_cap"}:
-        total_reward = min(accumulated_total, -0.5)
+    if termination_reason in {
+        "trainer_turn_cap",
+        "assistant_turn_safety_cap",
+        "episode_token_budget",
+        "environment_feedback_prompt_budget",
+        "invalid_output_prompt_budget",
+    }:
+        # Stopped before a fix: score it like a timeout. Otherwise per-step rewards could make
+        # running out of budget pay better than resolving the incident.
+        total_reward = min(accumulated_total, unresolved_reward(getattr(observation, "progress", 0.0)))
     else:
         total_reward = accumulated_total
 
@@ -1041,6 +1033,7 @@ def rollout_once(
         "env_mask": transcript.env_mask,
         "total_reward": total_reward,
         "termination_reason": termination_reason,
+        "num_steps": len(step_rewards),
         "alignment_fallback_count": alignment_fallback_count,
     }, tokenizer=tokenizer, prompt_fallback_ids=(prompt_selection.prompt_ids if prompt_selection else None))
 
@@ -1369,8 +1362,7 @@ def main() -> None:
             writer.writerow(["episode", "total_reward", "timestamp"])
     distributed_state.wait_for_everyone()
 
-    def _log_episodes(local_episode_metrics: list[dict[str, object]]):
-        global_episode_metrics = list(gather_object(local_episode_metrics))
+    def _log_episodes(global_episode_metrics: list[dict[str, object]]):
         if not global_episode_metrics:
             return
 
@@ -1444,8 +1436,15 @@ def main() -> None:
             pass
 
     # ---- Rollout function (called by GRPOTrainer each step) ----
+    fault_planner = GroupFaultPlanner(seed=grpo_config.seed)
+
     def rollout_func(prompts: list[str], trainer: GRPOTrainer) -> dict[str, list]:
         num_workers = len(envs)
+        # Colocate: every rank runs its own slice of the global batch.
+        # Server: only the main rank gets here, with the whole batch.
+        ranks = distributed_state.num_processes if args.vllm_mode == "colocate" else 1
+        first_index = distributed_state.process_index * len(prompts) if ranks > 1 else 0
+        fault_plans = fault_planner.plan(len(prompts) * ranks // args.num_generations)
 
         def _run_one(idx_prompt):
             idx, _prompt = idx_prompt
@@ -1461,6 +1460,7 @@ def main() -> None:
                 rollout_chat_template=rollout_chat_template,
                 prompt_budget_event_counter=prompt_budget_event_counter,
                 alignment_fallback_log_path=output_dir / "assistant_alignment_fallbacks.jsonl",
+                reset_kwargs=fault_plans[(first_index + idx) // args.num_generations],
             )
 
         # Parallel episodes across env workers, in batches of num_workers.
@@ -1492,8 +1492,12 @@ def main() -> None:
             episode_metrics.append({
                 "total_reward": episode["total_reward"],
                 "termination_reason": episode.get("termination_reason", "unknown"),
+                "num_steps": episode["num_steps"],
                 "alignment_fallback_count": episode.get("alignment_fallback_count", 0),
             })
+        if ranks > 1:
+            episode_metrics = list(gather_object(episode_metrics))
+        fault_planner.record(fault_plans, episode_metrics, args.num_generations)
         _log_episodes(episode_metrics)
 
         # Free cached GPU memory before backward pass to reduce OOM risk.

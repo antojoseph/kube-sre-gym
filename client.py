@@ -52,6 +52,7 @@ class KubeSreGymEnv(
             max_steps=obs_data.get("max_steps", 15),
             hint=obs_data.get("hint", ""),
             termination_reason=obs_data.get("termination_reason", ""),
+            progress=obs_data.get("progress", 0.0),
             done=payload.get("done", False),
             reward=payload.get("reward"),
             metadata=obs_data.get("metadata", {}),

@@ -1,0 +1,35 @@
+#!/bin/bash
+# Install k3s with every container image preloaded, so a cluster starts in seconds and never waits on Docker Hub,
+# and the pi coding agent with an unprivileged user to run it.
+set -euo pipefail
+K3S_VERSION=v1.34.1+k3s1 NODE_VERSION=v22.24.0 PI_VERSION=1.11.0
+case "$(uname -m)" in
+  x86_64) arch=amd64 binary=k3s node=x64 ;;
+  aarch64) arch=arm64 binary=k3s-arm64 node=arm64 ;;
+esac
+apt-get update -q
+apt-get install -qy --no-install-recommends ca-certificates curl git iptables kmod mount procps skopeo xz-utils
+
+cd "$(mktemp -d)"
+release="https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}"
+curl -fsSLO "$release/$binary" -O "$release/k3s-airgap-images-$arch.tar.zst" -O "$release/sha256sum-$arch.txt"
+sha256sum -c --ignore-missing "sha256sum-$arch.txt"
+install -m 755 "$binary" /usr/local/bin/k3s
+ln -s k3s /usr/local/bin/kubectl
+
+images=/var/lib/rancher/k3s/agent/images
+mkdir -p $images
+mv "k3s-airgap-images-$arch.tar.zst" $images/
+for image in nginx:1.25 python:3.11-slim busybox:1.36 redis:7 postgres:15; do
+  skopeo copy -q "docker://docker.io/library/$image" "docker-archive:$images/${image/:/-}.tar:docker.io/library/$image"
+done
+
+node_release="node-$NODE_VERSION-linux-$node.tar.xz"
+curl -fsSLO "https://nodejs.org/dist/$NODE_VERSION/$node_release" -O "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt"
+sha256sum -c --ignore-missing SHASUMS256.txt
+tar -xJf "$node_release" -C /usr/local --strip-components=1 --no-same-owner
+npm install -g --ignore-scripts --no-fund --no-audit "@earendil-works/pi-coding-agent@$PI_VERSION"
+useradd --create-home --shell /bin/bash sre
+
+pip install -q "openenv-core[core] @ git+https://github.com/meta-pytorch/OpenEnv.git@v0.2.1" \
+  "kubernetes>=28" PyYAML tabulate huggingface_hub openai anthropic

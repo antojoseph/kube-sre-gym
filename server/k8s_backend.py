@@ -16,9 +16,10 @@ from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
 from .base_manifest_registry import BaseManifestRegistry
-from .constants import APP_NAMESPACES, RESET_POLL_INTERVAL, RESET_MAX_POLLS, INJECTED_TAINT_KEY, WORKER_ID
+from .constants import APP_NAMESPACES, RESET_POLL_INTERVAL, RESET_MAX_POLLS, INJECTED_TAINT_KEY, WORKER_ID, HEALTHY_STATE, ROLLOUT_PENDING
+from .node_taints import remove_taint
 from .k8s_commands import CommandHandler, _pod_status
-from .k8s_injectors import FailureInjector
+from .k8s_injectors import FailureInjector, remaining_fault
 from .worker_namespace import rewrite_worker_command
 
 logger = logging.getLogger(__name__)
@@ -212,20 +213,17 @@ class K8sBackend:
             logger.error(f"Execute error: {e}", exc_info=True)
             return f"ERROR: {str(e)}"
 
-    def inject_failure(self, failure_type: str, params: dict) -> str:
+    def inject_failure(self, failure_type: str, params: dict) -> None:
         """Inject a real failure into the GKE cluster."""
-        return self.injector.inject(failure_type, params)
+        self.injector.inject(failure_type, params)
 
     def _cleanup_node_taints(self) -> None:
         try:
             nodes = self.v1.list_node()
             for node in nodes.items:
-                if node.spec.taints:
-                    cleaned = [t for t in node.spec.taints if t.key != INJECTED_TAINT_KEY]
-                    if len(cleaned) != len(node.spec.taints):
-                        body = {"spec": {"taints": cleaned if cleaned else None}}
-                        self.v1.patch_node(node.metadata.name, body)
-                        logger.info(f"Removed {INJECTED_TAINT_KEY} taint from {node.metadata.name}")
+                # Only this worker's taint: the others may be mid-episode on the same node.
+                if remove_taint(self.v1, node.metadata.name, INJECTED_TAINT_KEY):
+                    logger.info(f"Removed {INJECTED_TAINT_KEY} taint from {node.metadata.name}")
         except ApiException as e:
             logger.warning(f"Failed to clean node taints: {e.reason}")
 
@@ -524,6 +522,60 @@ class K8sBackend:
             mode=mode,
         )
 
+    def _ensure_databases(self, namespace: str) -> None:
+        """Create the databases this namespace's apps connect to, if missing."""
+        resources = self.base_registry.namespace_resources(namespace)
+        created = []
+        for name, body in resources.statefulsets.items():
+            if f"@{name}." not in str(resources.deployments):
+                continue
+            try:
+                self.apps_v1.read_namespaced_stateful_set(name, namespace)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                self.apps_v1.create_namespaced_stateful_set(namespace, body)
+                created.append(name)
+        for _ in range(RESET_MAX_POLLS):
+            created = [
+                name for name in created
+                if not self.apps_v1.read_namespaced_stateful_set(name, namespace).status.ready_replicas
+            ]
+            if not created:
+                return
+            time.sleep(RESET_POLL_INTERVAL)
+        logger.warning("Databases not ready in %s: %s", namespace, created)
+
+    def _forget_past_episodes(self, namespace: str) -> None:
+        """Delete old events and rollout revisions, so they cannot mislead or help in this episode."""
+        try:
+            for deployment in self.base_registry.namespace_resources(namespace).deployments:
+                for old in list(self.commands.revisions(deployment, namespace).values())[:-1]:
+                    self.apps_v1.delete_namespaced_replica_set(old.metadata.name, namespace)
+            self.v1.delete_collection_namespaced_event(namespace)
+        except ApiException as exc:
+            logger.warning("Failed to clear history in %s: %s", namespace, exc.reason)
+
+    def deployment_problem(self, namespace: str, name: str) -> str | None:
+        """Why a deployment is not repaired yet, or None once its fault is gone and it is fully rolled out."""
+        try:
+            d = self.apps_v1.read_namespaced_deployment(name, namespace)
+        except ApiException as exc:
+            return f"cannot read deployment: {exc.reason}"
+        fault = remaining_fault(d)
+        if fault:
+            return fault
+        wanted = HEALTHY_STATE.get(namespace, {}).get(name, {}).get("replicas", 1)
+        status = d.status
+        if (
+            (status.observed_generation or 0) < d.metadata.generation
+            or (status.updated_replicas or 0) < d.spec.replicas
+            or (status.ready_replicas or 0) < max(wanted, d.spec.replicas)
+            or (status.replicas or 0) > d.spec.replicas
+        ):
+            return ROLLOUT_PENDING
+        return None
+
     def reset(self, mode: str = "in_place") -> ResetResult:
         """Reset cluster to the canonical base application state."""
         if mode not in {"in_place", "recreate"}:
@@ -534,6 +586,9 @@ class K8sBackend:
         for namespace in self.managed_namespaces:
             self._ensure_namespace_exists(namespace)
             self._cleanup_namespaced_fault_artifacts(namespace)
+            for service_body in self.base_registry.namespace_resources(namespace).services.values():
+                self._replace_service_from_manifest(namespace, service_body)
+            self._ensure_databases(namespace)
             if mode == "recreate":
                 self._recreate_namespace_deployments(namespace)
             else:
@@ -549,7 +604,10 @@ class K8sBackend:
             subprocess.run(["kubectl", "apply", "-R", "-f", base_dir],
                            capture_output=True, timeout=60)
 
-        return self._wait_for_reset_readiness(self.managed_namespaces, mode)
+        result = self._wait_for_reset_readiness(self.managed_namespaces, mode)
+        for namespace in self.managed_namespaces:
+            self._forget_past_episodes(namespace)
+        return result
 
     def check_health(self) -> dict:
         """Return {namespace: {pod_name: status}} for all app namespaces."""

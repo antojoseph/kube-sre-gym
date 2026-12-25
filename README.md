@@ -60,24 +60,27 @@ Each training episode:
 3. **Agent acts** -- receives cluster status, outputs kubectl commands (up to 25 turns)
 4. **Judge scores** -- local Nemotron-120B evaluates each action with feedback
 5. **Resolution check** -- polls pod health across all namespaces
-6. **Reward** -- resolved episodes get +3 to +5, timeouts get -2.0
+6. **Reward** -- resolved episodes get +3 to +5, timeouts get -2.0 to -0.5 depending on how much of the fault was investigated and repaired
 7. **GRPO update** -- 24 generations per prompt, advantages computed across the group
 
 ## Fault Types
 
 | Type | Symptoms | Fix |
 |------|----------|-----|
-| `oom_kill` | OOMKilled (exit 137) | `kubectl set resources --limits=memory=256Mi` |
-| `crashloop` | CrashLoopBackOff | `kubectl rollout restart` |
-| `image_pull` | ImagePullBackOff | `kubectl set image <correct-image>` |
+| `oom_kill` | OOMKilled (exit 137) right after start | `kubectl set resources --limits=memory=256Mi` |
+| `crashloop` | CrashLoopBackOff, logs name the missing module or config file | `kubectl rollout undo` |
+| `image_pull` | ImagePullBackOff, full outage (old pod already stopped) | `kubectl set image <correct-image>` |
 | `scale_zero` | 0 pods running | `kubectl scale --replicas=N` |
-| `bad_config` | CrashLoop from bad env var | `kubectl set env` with correct value |
-| `readiness_probe` | Running but 0/1 Ready | Remove or fix readiness probe |
-| `pending_resources` | Pods stuck Pending | `kubectl set resources` to sane values |
-| `liveness_kill` | CrashLoop but logs clean | Remove or fix liveness probe |
-| `resource_quota` | New pods blocked | `kubectl delete resourcequota` |
-| `stuck_rollout` | Old pods serving, new pod failing | `kubectl rollout undo` |
-| `node_taint` | Pods Pending, taint mismatch | `kubectl taint nodes --remove` |
+| `bad_config` | `payment-worker` exits because it cannot reach its database | `kubectl set env` with correct value |
+| `readiness_probe` | New pod Running but 0/1 Ready, rollout stuck | Remove or fix readiness probe |
+| `pending_resources` | Pods stuck Pending (500 cores requested) | `kubectl set resources` to sane values |
+| `liveness_kill` | Restarts but logs clean | Remove or fix liveness probe |
+| `resource_quota` | Evicted pods cannot be recreated | `kubectl delete resourcequota` |
+| `stuck_rollout` | Old pods serving, new pod in ImagePullBackOff | `kubectl rollout undo` |
+| `node_taint` | Pods Pending, taint left after maintenance | `kubectl taint node <node> <key>:NoSchedule-` |
+
+Every fault, alert and fix above was checked on a real k3s cluster. A fault that fails to appear is
+reported and skipped for a while, so it cannot stall training.
 
 ## Quick Start
 
@@ -197,6 +200,17 @@ The OOM fix only keeps the first turn's prompt_ids. During backward pass, TRL co
 ### requests.Session thread safety (server mode only)
 
 With the vLLM lock removed in server mode, multiple threads share VLLMClient's requests.Session. The library documents Session as not thread-safe, but 16,000+ generations with zero errors observed. Re-enable the lock if intermittent HTTP errors appear.
+
+## Evaluating a Model on Modal
+
+`modal_eval/` gives the [pi coding agent](https://pi.dev) 21 single faults, 9 designed incidents and 2 three-fault combinations. Each runs on its own real k3s cluster in a Modal VM sandbox. pi gets a shell with the real `kubectl` and only the alert to go on. Afterwards the gym checks the cluster, and Claude rules on the repair. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
+
+```bash
+modal run modal_eval/app.py --stage check   # CPU only: applies the known fix to every incident
+modal run modal_eval/app.py --stage run     # pi with Qwen3-8B, three attempts per incident
+```
+
+Transcripts go to `results/`. "Solved" needs both the cluster checks and Claude; "cluster really fixed" ignores Claude. Training uses the gym's own command loop instead of pi, so the two are not directly comparable.
 
 ## Project Structure
 

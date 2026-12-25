@@ -5,6 +5,7 @@ Dict-based dispatch replaces the if/elif chain. Each handler is a method that
 takes (parts, namespace) and returns a string (matching kubectl output format).
 """
 
+import json
 import logging
 import re
 import time
@@ -12,9 +13,11 @@ from datetime import datetime, timezone
 
 from kubernetes import client
 from kubernetes.client.rest import ApiException
+from kubernetes.utils.quantity import parse_quantity
 from tabulate import tabulate
 
-from .constants import DEFAULT_NAMESPACE
+from .constants import DEFAULT_NAMESPACE, FAULT_TAINT_PREFIX, INJECTED_TAINT_KEY
+from .node_taints import remove_taint
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +173,7 @@ class CommandHandler:
                 e.type or "Normal",
                 e.reason or "",
                 f"{e.involved_object.kind}/{e.involved_object.name}"[:20],
-                (e.message or "")[:80],
+                (e.message or "")[:160],
             ])
         return tabulate(rows, headers=["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"], tablefmt="plain")
 
@@ -286,6 +289,8 @@ class CommandHandler:
     # ---- describe ----
 
     def _cmd_describe(self, parts: list[str], ns: str | None) -> str:
+        if parts and "/" in parts[0]:
+            parts = parts[0].split("/", 1) + parts[1:]
         if len(parts) < 2:
             return "error: resource name required"
 
@@ -301,13 +306,24 @@ class CommandHandler:
             return f"error: unsupported describe for {rtype}"
         return handler(rname, ns)
 
+    def _find_pods(self, name: str, namespace: str) -> list:
+        """The pod with this name, else every pod it prefixes, unready ones first."""
+        name = name.split("/")[-1]
+        pods = self.v1.list_namespaced_pod(namespace).items
+        exact = [p for p in pods if p.metadata.name == name]
+        return exact or sorted(
+            (p for p in pods if p.metadata.name.startswith(name)),
+            key=lambda p: (_pod_is_ready(p), p.metadata.name),
+        )
+
     def _describe_pod(self, name: str, ns: str | None) -> str:
         namespace = ns or DEFAULT_NAMESPACE
-        pods = self.v1.list_namespaced_pod(namespace)
-        pod = next((p for p in pods.items if name in p.metadata.name), None)
-        if not pod:
+        pods = self._find_pods(name, namespace)
+        if not pods:
             return f'Error from server (NotFound): pods "{name}" not found in namespace "{namespace}"'
+        return "\n\n".join(self._describe_one_pod(pod, namespace) for pod in pods[:3])
 
+    def _describe_one_pod(self, pod, namespace: str) -> str:
         lines = [
             f"Name:         {pod.metadata.name}",
             f"Namespace:    {pod.metadata.namespace}",
@@ -331,8 +347,12 @@ class CommandHandler:
                     lines.append("    Requests:")
                     for k, v in c.resources.requests.items():
                         lines.append(f"      {k}:     {v}")
+            if c.command:
+                lines.append(f"    Command:        {c.command}")
             if c.liveness_probe:
                 lines.append(f"    Liveness:       {_format_probe(c.liveness_probe)}")
+            if c.readiness_probe:
+                lines.append(f"    Readiness:      {_format_probe(c.readiness_probe)}")
             if c.env:
                 lines.append("    Environment:")
                 for e in c.env:
@@ -402,7 +422,7 @@ class CommandHandler:
         lines = [f"Name:         {n.metadata.name}"]
 
         # Taints (critical for diagnosing scheduling failures)
-        taints = n.spec.taints or []
+        taints = self._visible_taints(n)
         if taints:
             lines.append("Taints:")
             for t in taints:
@@ -472,17 +492,18 @@ class CommandHandler:
             if p in ("--previous", "-p"):
                 previous = True
 
-        pods = self.v1.list_namespaced_pod(namespace)
-        matched = next((p for p in pods.items if pod_name in p.metadata.name), None)
-        if not matched:
+        found = self._find_pods(pod_name, namespace)
+        if not found:
             return f'Error from server (NotFound): pods "{pod_name}" not found'
+        matched = found[0]
+        note = f"Found {len(found)} pods, using pod/{matched.metadata.name}\n" if len(found) > 1 else ""
         try:
             logs = self.v1.read_namespaced_pod_log(
                 matched.metadata.name, namespace, container=container,
                 tail_lines=tail, previous=previous)
-            return logs if logs else "(no logs)"
+            return note + (logs if logs else "(no logs)")
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
 
     # ---- top ----
 
@@ -542,14 +563,21 @@ class CommandHandler:
             self.apps_v1.patch_namespaced_deployment(deploy_name, namespace, body)
             return f"deployment.apps/{deploy_name} restarted"
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
 
     def _cmd_rollout(self, parts: list[str], ns: str | None) -> str:
         if not parts:
-            return "error: subcommand required (restart, status, undo)"
+            return "error: subcommand required (restart, status, undo, history)"
+        revision = 0
+        for i, part in enumerate(parts):
+            if part.startswith("--to-revision"):
+                value = part.partition("=")[2] or "".join(parts[i + 1:i + 2])
+                if not value.isdigit():
+                    return f'error: invalid argument "{value}" for "--to-revision"'
+                revision = int(value)
         sub = parts[0]
         # Support both "rollout restart deployment/name" and "rollout restart deployment name"
-        if sub in ("restart", "status", "undo") and len(parts) > 1:
+        if sub in ("restart", "status", "undo", "history") and len(parts) > 1:
             if "/" in parts[1]:
                 deploy_name = parts[1].split("/")[-1]
             elif parts[1] in ("deployment", "deploy", "deployments") and len(parts) > 2:
@@ -560,7 +588,9 @@ class CommandHandler:
             if sub == "restart":
                 return self.rollout_restart(deploy_name, namespace)
             elif sub == "undo":
-                return self._rollout_undo(deploy_name, namespace)
+                return self._rollout_undo(deploy_name, namespace, revision)
+            elif sub == "history":
+                return self._rollout_history(deploy_name, namespace)
             else:
                 return self._rollout_status(deploy_name, namespace)
         return "error: unsupported rollout command"
@@ -579,40 +609,45 @@ class CommandHandler:
                     f"{updated} out of {desired} new replicas have been updated, "
                     f"{available} available, {ready} ready...")
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
 
-    def _rollout_undo(self, deploy_name: str, ns: str) -> str:
-        """Rollback deployment to previous revision by copying the previous
-        ReplicaSet's pod template into the deployment spec."""
+    def revisions(self, deploy_name: str, ns: str) -> dict[int, client.V1ReplicaSet]:
+        """This deployment's saved revisions, oldest first."""
+        revisions = {}
+        for rs in self.apps_v1.list_namespaced_replica_set(ns).items:
+            if any(ref.kind == "Deployment" and ref.name == deploy_name for ref in rs.metadata.owner_references or []):
+                annotations = rs.metadata.annotations or {}
+                revisions[int(annotations.get("deployment.kubernetes.io/revision", "0"))] = rs
+        return dict(sorted(revisions.items()))
+
+    def _rollout_history(self, deploy_name: str, ns: str) -> str:
         try:
-            # Find ReplicaSets owned by this deployment
-            rs_list = self.apps_v1.list_namespaced_replica_set(ns)
-            owned_rs = []
-            for rs in rs_list.items:
-                for ref in (rs.metadata.owner_references or []):
-                    if ref.kind == "Deployment" and ref.name == deploy_name:
-                        revision = int(
-                            (rs.metadata.annotations or {}).get(
-                                "deployment.kubernetes.io/revision", "0"
-                            )
-                        )
-                        owned_rs.append((revision, rs))
-
-            if len(owned_rs) < 2:
-                return f"error: no previous revision found for deployment \"{deploy_name}\""
-
-            # Sort by revision descending, pick the second-highest (previous)
-            owned_rs.sort(key=lambda x: x[0], reverse=True)
-            prev_revision, prev_rs = owned_rs[1]
-
-            # Patch deployment's pod template to match the previous RS
-            deploy = self.apps_v1.read_namespaced_deployment(deploy_name, ns)
-            deploy.spec.template = prev_rs.spec.template
-            self.apps_v1.replace_namespaced_deployment(deploy_name, ns, deploy)
-
-            return f"deployment.apps/{deploy_name} rolled back to revision {prev_revision}"
+            self.apps_v1.read_namespaced_deployment(deploy_name, ns)
+            rows = []
+            for revision, rs in self.revisions(deploy_name, ns).items():
+                container = rs.spec.template.spec.containers[0]
+                rows.append([revision, container.image, " ".join(container.command or []) or "<image default>"])
+            return f"deployment.apps/{deploy_name}\n" + tabulate(
+                rows, headers=["REVISION", "IMAGE", "COMMAND"], tablefmt="plain"
+            )
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
+
+    def _rollout_undo(self, deploy_name: str, ns: str, to_revision: int = 0) -> str:
+        """Copy an earlier revision's pod template into the deployment: the previous one unless given."""
+        try:
+            deploy = self.apps_v1.read_namespaced_deployment(deploy_name, ns)
+            revisions = self.revisions(deploy_name, ns)
+            if to_revision and to_revision not in revisions:
+                return f"error: unable to find specified revision {to_revision} in history"
+            if not to_revision and len(revisions) < 2:
+                return f"error: no rollout history found for deployment \"{deploy_name}\""
+            target = to_revision or list(revisions)[-2]
+            deploy.spec.template = revisions[target].spec.template
+            self.apps_v1.replace_namespaced_deployment(deploy_name, ns, deploy)
+            return f"deployment.apps/{deploy_name} rolled back to revision {target}"
+        except ApiException as e:
+            return _api_error(e)
 
     def set_resources(self, parts: list[str], ns: str) -> str:
         """Set resource limits/requests on a deployment. Used by both agent commands and injectors."""
@@ -655,10 +690,12 @@ class CommandHandler:
                         c.resources = client.V1ResourceRequirements()
                     if limits:
                         c.resources.limits = {**(c.resources.limits or {}), **limits}
-                        # Clear requests that would exceed new limits
-                        if c.resources.requests:
-                            for k in limits:
-                                c.resources.requests.pop(k, None)
+                        # A request above its limit is rejected. None removes the old request;
+                        # leaving the key out of a patch would keep it.
+                        current = c.resources.requests or {}
+                        for k, limit in limits.items():
+                            if k in current and parse_quantity(current[k]) > parse_quantity(limit):
+                                current[k] = None
                     if requests:
                         c.resources.requests = {**(c.resources.requests or {}), **requests}
                     matched = True
@@ -667,8 +704,10 @@ class CommandHandler:
                         f"Available containers: {available_containers}")
             self.apps_v1.patch_namespaced_deployment(deploy_name, ns, deploy)
             return f"deployment.apps/{deploy_name} resource requirements updated"
+        except ValueError as e:
+            return f"error: invalid resource quantity: {e}"
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
 
     def set_image(self, parts: list[str], ns: str) -> str:
         """Set container image on a deployment."""
@@ -699,7 +738,7 @@ class CommandHandler:
             self.apps_v1.patch_namespaced_deployment(deploy_name, ns, deploy)
             return f"deployment.apps/{deploy_name} image updated"
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
 
     def set_env(self, parts: list[str], ns: str) -> str:
         """Set environment variables on a deployment."""
@@ -729,7 +768,7 @@ class CommandHandler:
             self.apps_v1.patch_namespaced_deployment(deploy_name, ns, deploy)
             return f"deployment.apps/{deploy_name} env updated"
         except ApiException as e:
-            return f"Error: {e.reason}"
+            return _api_error(e)
 
     def _cmd_set(self, parts: list[str], ns: str | None) -> str:
         namespace = ns or DEFAULT_NAMESPACE
@@ -756,20 +795,20 @@ class CommandHandler:
                 self.v1.delete_namespaced_pod(parts[1], namespace)
                 return f'pod "{parts[1]}" deleted'
             except ApiException as e:
-                return f"Error: {e.reason}"
+                return _api_error(e)
         elif rtype == "resourcequota" and len(parts) > 1:
             try:
                 self.v1.delete_namespaced_resource_quota(parts[1], namespace)
                 return f'resourcequota "{parts[1]}" deleted'
             except ApiException as e:
-                return f"Error: {e.reason}"
+                return _api_error(e)
         elif rtype in ("networkpolicy", "netpol") and len(parts) > 1:
             try:
                 net_v1 = client.NetworkingV1Api()
                 net_v1.delete_namespaced_network_policy(parts[1], namespace)
                 return f'networkpolicy "{parts[1]}" deleted'
             except ApiException as e:
-                return f"Error: {e.reason}"
+                return _api_error(e)
         return "error: unsupported delete"
 
     # ---- scale ----
@@ -795,7 +834,7 @@ class CommandHandler:
                 self.apps_v1.patch_namespaced_deployment(deploy_name, namespace, body)
                 return f"deployment.apps/{deploy_name} scaled"
             except ApiException as e:
-                return f"Error: {e.reason}"
+                return _api_error(e)
         return "error: deployment name and --replicas required"
 
     # ---- taint ----
@@ -815,41 +854,31 @@ class CommandHandler:
         except ApiException:
             return f'Error from server (NotFound): nodes "{node_name}" not found'
 
+        if not taint_spec.endswith("-"):
+            # A new taint would block every worker on this node, and no incident needs one.
+            return "Error from server (Forbidden): adding node taints is not permitted"
+
         # Remove taint: key:effect- or key-
-        if taint_spec.endswith("-"):
-            taint_spec = taint_spec[:-1]
-            key, _, effect = taint_spec.partition(":")
-            existing = node.spec.taints or []
-            new_taints = [
-                t for t in existing
-                if not (t.key == key and (not effect or t.effect == effect))
-            ]
-            if len(new_taints) == len(existing):
-                return f'taint "{key}" not found'
-            body = {"spec": {"taints": new_taints if new_taints else None}}
-            self.v1.patch_node(node_name, body)
-            return f'node/{node_name} untainted'
-        else:
-            # Add taint: key=value:effect or key:effect
-            if ":" not in taint_spec:
-                return "error: taint must include effect (e.g., key=value:NoSchedule)"
-            kv, effect = taint_spec.rsplit(":", 1)
-            if effect not in ("NoSchedule", "PreferNoSchedule", "NoExecute"):
-                return f"error: invalid effect '{effect}'"
-            key, _, value = kv.partition("=")
-            existing = node.spec.taints or []
-            existing.append(client.V1Taint(key=key, value=value or None, effect=effect))
-            body = {"spec": {"taints": [
-                {"key": t.key, "value": t.value, "effect": t.effect} for t in existing
-            ]}}
-            self.v1.patch_node(node_name, body)
-            return f'node/{node_name} tainted'
+        key, _, effect = taint_spec[:-1].partition(":")
+        key = key.partition("=")[0]
+        if key != INJECTED_TAINT_KEY and any(t.key == key for t in self._visible_taints(node)):
+            return f'Error from server (Forbidden): taint "{key}" is managed by the cluster'
+        if key != INJECTED_TAINT_KEY or not remove_taint(self.v1, node_name, key, effect):
+            return f'error: taint "{key}" not found'
+        return f"node/{node_name} untainted"
+
+    @staticmethod
+    def _visible_taints(node) -> list:
+        """The node's taints without the faults injected for other workers."""
+        return [
+            t for t in (node.spec.taints or [])
+            if t.key == INJECTED_TAINT_KEY or not t.key.startswith(FAULT_TAINT_PREFIX)
+        ]
 
     # ---- patch ----
 
     def _cmd_patch(self, raw_cmd: str, ns: str | None) -> str:
         """Handle kubectl patch — parses from raw command string to preserve JSON body."""
-        import json
         namespace = ns or DEFAULT_NAMESPACE
         parts = raw_cmd.split()
         if len(parts) < 2:
@@ -914,8 +943,24 @@ def _format_age(timestamp) -> str:
     return f"{seconds // 86400}d"
 
 
+def _api_error(exc: ApiException) -> str:
+    """Render an API error like kubectl does, including the server's explanation."""
+    try:
+        body = json.loads(exc.body)
+        return f"Error from server ({body['reason']}): {body['message']}"
+    except (TypeError, ValueError, KeyError):
+        return f"Error from server ({exc.reason})"
+
+
+def _pod_is_ready(pod) -> bool:
+    statuses = pod.status.container_statuses or []
+    return bool(statuses) and all(cs.ready for cs in statuses)
+
+
 def _pod_status(pod) -> str:
     """Extract the display status for a pod (matches kubectl output)."""
+    if getattr(pod.metadata, "deletion_timestamp", None):
+        return "Terminating"
     status = pod.status.phase or "Unknown"
     for cs in (pod.status.container_statuses or []):
         if cs.state and cs.state.waiting and cs.state.waiting.reason:

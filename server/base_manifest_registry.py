@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
+from .constants import other_workers_tolerations
 from .worker_namespace import rewrite_worker_manifest_strings
 
 
@@ -16,6 +17,7 @@ MANAGED_BASE_NAMESPACES = ("payments", "frontend", "auth")
 class NamespaceResources:
     deployments: dict[str, dict]
     services: dict[str, dict]
+    statefulsets: dict[str, dict] = field(default_factory=dict)
 
 
 class BaseManifestRegistry:
@@ -42,6 +44,10 @@ class BaseManifestRegistry:
                 name: self._render_resource(doc, namespace, ns_suffix)
                 for name, doc in resources.services.items()
             },
+            statefulsets={
+                name: self._render_resource(doc, namespace, ns_suffix)
+                for name, doc in resources.statefulsets.items()
+            },
         )
 
     def deployment_selector(self, namespace: str, deployment_name: str) -> dict[str, str]:
@@ -64,12 +70,13 @@ class BaseManifestRegistry:
             namespace_dir = self._base_dir / base_namespace
             deployments: dict[str, dict] = {}
             services: dict[str, dict] = {}
+            statefulsets: dict[str, dict] = {}
             for manifest_path in sorted(namespace_dir.glob("*.yaml")):
                 for doc in yaml.safe_load_all(manifest_path.read_text()):
                     if not isinstance(doc, dict):
                         continue
                     kind = doc.get("kind")
-                    if kind not in {"Deployment", "Service"}:
+                    if kind not in {"Deployment", "Service", "StatefulSet"}:
                         continue
                     metadata = doc.get("metadata", {})
                     name = metadata.get("name")
@@ -77,11 +84,14 @@ class BaseManifestRegistry:
                         continue
                     if kind == "Deployment":
                         deployments[name] = doc
+                    elif kind == "StatefulSet":
+                        statefulsets[name] = doc
                     else:
                         services[name] = doc
             resources[base_namespace] = NamespaceResources(
                 deployments=deployments,
                 services=services,
+                statefulsets=statefulsets,
             )
         return resources
 
@@ -98,4 +108,9 @@ class BaseManifestRegistry:
     def _render_resource(manifest: dict, namespace: str, ns_suffix: str) -> dict:
         body = rewrite_worker_manifest_strings(copy.deepcopy(manifest), ns_suffix)
         body.setdefault("metadata", {})["namespace"] = namespace
+        if body.get("kind") in {"Deployment", "StatefulSet"}:
+            worker_id = int(ns_suffix.lstrip("-") or 0)
+            body["spec"]["template"]["spec"].setdefault("tolerations", []).extend(
+                other_workers_tolerations(worker_id)
+            )
         return body

@@ -41,3 +41,28 @@ def apply_chat_template_without_thinking(
             tokenize=False,
         )
     return _EMPTY_THINK_PREAMBLE_RE.sub(r"\1", prompt)
+
+
+def parse_commands(text: str) -> list[str]:
+    """Extract kubectl/diagnose/fix commands from agent response.
+
+    Returns at most 2 commands per turn to prevent the agent from spamming
+    duplicate commands in a single response. The system prompt tells the agent
+    to output one command at a time.
+    """
+    commands = []
+    seen = set()
+    for line in text.strip().split("\n"):
+        line = line.strip()
+        if line.startswith(("kubectl ", "diagnose:", "fix:")):
+            if line not in seen:
+                commands.append(line)
+                seen.add(line)
+        elif line.startswith(("- kubectl", "* kubectl", "> kubectl")):
+            cmd = line.lstrip("-*> ")
+            if cmd not in seen:
+                commands.append(cmd)
+                seen.add(cmd)
+        if len(commands) >= 2:
+            break
+    return commands

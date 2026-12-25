@@ -579,6 +579,55 @@ def test_rollout_once_keeps_env_timeout_reward(monkeypatch, tmp_path):
     assert rollout["termination_reason"] == "timeout"
 
 
+@pytest.mark.parametrize("progress, expected", [(0.0, -2.0), (0.4, -1.4)])
+def test_running_out_of_tokens_never_pays_like_a_fix(monkeypatch, tmp_path, progress, expected):
+    tokenizer = CharTokenizer()
+    assistant_text = "kubectl get pods -A"
+    observation = SimpleNamespace(
+        command_output="ok", cluster_status_summary="", active_alerts=[], steps_taken=1,
+        max_steps=15, hint="", termination_reason="", progress=progress,
+    )
+    resets = []
+
+    def reset(**kwargs):
+        resets.append(kwargs)
+        return SimpleNamespace(observation=observation, reward=0.0, done=False)
+
+    env = SimpleNamespace(
+        reset=reset,
+        step=lambda _action: SimpleNamespace(observation=observation, reward=1.0, done=False),
+    )
+
+    def fake_generate_rollout_completions(_trainer, prompts):
+        completion_ids = tokenize_prompt(tokenizer, assistant_text)
+        return [{
+            "prompt_ids": tokenize_prompt(tokenizer, prompts[0]),
+            "completion_ids": completion_ids,
+            "logprobs": [-0.1] * len(completion_ids),
+            "text": assistant_text,
+        }]
+
+    monkeypatch.setenv("AGENT_TRANSCRIPT_LOG", str(tmp_path / "agent_transcripts.jsonl"))
+    monkeypatch.setattr(train, "generate_rollout_completions", fake_generate_rollout_completions)
+
+    plan = {"seed": 1, "fault_type": "oom_kill", "difficulty": 0.2}
+    rollout = rollout_once(
+        trainer=SimpleNamespace(accelerator=SimpleNamespace(is_main_process=True)),
+        env=env,
+        tokenizer=tokenizer,
+        system_prompt=SYSTEM_PROMPT,
+        max_turns=0,
+        max_prompt_tokens=100_000,
+        max_episode_tokens=len(SYSTEM_PROMPT) + 1000,
+        reset_kwargs=plan,
+    )
+
+    assert resets == [plan]
+    assert rollout["num_steps"] > 2
+    assert rollout["termination_reason"] == "episode_token_budget"
+    assert rollout["total_reward"] == pytest.approx(expected)
+
+
 def test_resolve_effective_max_turns_uses_assistant_safety_cap_when_max_turns_zero():
     observation = SimpleNamespace(max_steps=3)
 

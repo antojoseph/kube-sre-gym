@@ -9,6 +9,8 @@ metadata:
     tier: worker
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: payment-worker
@@ -28,8 +30,16 @@ spec:
                 echo "FATAL: DATABASE_URL not set"
                 exit 1
               fi
-              echo "Worker connected to $DATABASE_URL, processing payments..."
-              while true; do sleep 60; echo "heartbeat"; done
+              trap 'exit 0' TERM
+              address=${DATABASE_URL#*://}
+              address=${address##*@}
+              address=${address%%/*}
+              if ! nc -z -w 5 "${address%%:*}" "${address##*:}"; then
+                echo "FATAL: cannot connect to database at $address"
+                exit 1
+              fi
+              echo "Connected to database at $address, processing payments..."
+              while true; do sleep 60 & wait $!; echo "heartbeat"; done
           env:
             - name: DATABASE_URL
               value: "postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments"

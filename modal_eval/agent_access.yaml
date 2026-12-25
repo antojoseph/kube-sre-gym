@@ -1,0 +1,45 @@
+# What the agent's own kubectl may do: read everything, change the applications, and change node taints.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sre, namespace: default}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: sre-read}
+rules:
+- {apiGroups: ["*"], resources: ["*"], verbs: [get, list, watch]}
+- {apiGroups: [""], resources: [nodes], verbs: [patch, update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: sre-write}
+rules:
+- apiGroups: [""]
+  resources: [pods, pods/log, pods/exec, pods/eviction, pods/portforward, services, configmaps, secrets, events,
+              resourcequotas, limitranges, persistentvolumeclaims, serviceaccounts]
+  verbs: ["*"]
+- {apiGroups: [apps, batch, autoscaling, policy, networking.k8s.io], resources: ["*"], verbs: ["*"]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: sre-read}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: sre-read}
+subjects: [{kind: ServiceAccount, name: sre, namespace: default}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: sre-write, namespace: payments}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: sre-write}
+subjects: [{kind: ServiceAccount, name: sre, namespace: default}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: sre-write, namespace: frontend}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: sre-write}
+subjects: [{kind: ServiceAccount, name: sre, namespace: default}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: sre-write, namespace: auth}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: sre-write}
+subjects: [{kind: ServiceAccount, name: sre, namespace: default}]

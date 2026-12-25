@@ -10,6 +10,11 @@ from pydantic import Field
 from openenv.core.env_server.types import Action, Observation, State
 
 
+def unresolved_reward(progress: float) -> float:
+    """Total reward for an episode that ended without a fix: -2.0, up to -0.5 for progress."""
+    return -2.0 + 1.5 * progress
+
+
 class KubeSreGymAction(Action):
     """Agent's action — a kubectl command or diagnosis/fix statement."""
     command: str = Field(..., min_length=1, description="kubectl command or diagnose:/fix: statement")
@@ -24,6 +29,10 @@ class KubeSreGymObservation(Observation):
     max_steps: int = Field(default=15, description="Max steps per episode")
     hint: str = Field(default="", description="Hint for junior persona")
     termination_reason: str = Field(default="", description="Why the episode ended, if applicable")
+    progress: float = Field(
+        default=0.0, ge=0, le=1,
+        description="How much of the fault was investigated and repaired. For scoring; not shown to the agent",
+    )
 
 
 class KubeSreGymState(State):

@@ -19,7 +19,17 @@ import time
 
 from .llm_client import LLMClient
 from .k8s_backend import K8sBackend
-from .constants import TOPOLOGY, HEALTHY_STATE
+from .constants import (
+    BAD_COMMANDS,
+    BAD_CPU,
+    BAD_DATABASE_HOST,
+    BAD_LIVENESS_PORT,
+    BAD_READINESS_PATH,
+    BAD_TAG_SUFFIX,
+    HEALTHY_STATE,
+    OOM_MEMORY,
+    TOPOLOGY,
+)
 from .worker_namespace import apply_worker_namespace_to_scenario
 
 try:
@@ -38,25 +48,25 @@ WARMUP_SCENARIOS = [
         "name": "wrong-database-url-worker",
         "namespace": "payments",
         "deployment": "payment-worker",
-        "root_cause": "payment-worker DATABASE_URL env var points to non-existent host",
-        "alert_message": "CRITICAL: payment-worker CrashLoopBackOff, cannot connect to database",
+        "root_cause": "payment-worker DATABASE_URL env var points at payments-db, a host that does not exist (the database is payment-db)",
+        "alert_message": "CRITICAL [payments] payment-worker: processing queue growing, no messages consumed",
         "correct_fix_description": "Set DATABASE_URL back to correct postgres connection string",
-        "steps": [{"action": "kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://wrong-host.invalid:5432/payments",
+        "steps": [{"action": "kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@payments-db.payments.svc.cluster.local:5432/payments",
                     "effect": "payment-worker cannot connect to database"}],
         "diagnosis_steps": ["kubectl get pods -n payments", "kubectl logs payment-worker -n payments --tail=50"],
         "fix_steps": ["kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments"],
         "verify_steps": ["kubectl get pods -n payments"],
         "red_herrings": [],
-        "expected_observation_hints": ["connection refused", "host not found"],
+        "expected_observation_hints": ["CrashLoopBackOff", "bad address", "cannot connect to database"],
     },
     {
         "name": "oom-kill-payment-gateway",
         "namespace": "payments",
         "deployment": "payment-gateway",
         "root_cause": "payment-gateway memory limit set too low, causing OOMKill",
-        "alert_message": "CRITICAL: payment-gateway pods OOMKilled, service unavailable",
+        "alert_message": "WARNING [payments] payment-gateway: pods from the latest change keep restarting",
         "correct_fix_description": "Increase memory limits on payment-gateway back to 256Mi",
-        "steps": [{"action": "kubectl set resources deployment/payment-gateway -n payments --limits=memory=4Mi",
+        "steps": [{"action": f"kubectl set resources deployment/payment-gateway -n payments --limits=memory={OOM_MEMORY}",
                     "effect": "payment-gateway OOMKilled (exit code 137)"}],
         "diagnosis_steps": ["kubectl get pods -n payments", "kubectl describe pod payment-gateway -n payments"],
         "fix_steps": ["kubectl set resources deployment/payment-gateway -n payments --limits=memory=256Mi"],
@@ -68,10 +78,10 @@ WARMUP_SCENARIOS = [
         "name": "bad-image-web-app",
         "namespace": "frontend",
         "deployment": "web-app",
-        "root_cause": "web-app image tag changed to nonexistent version",
-        "alert_message": "WARNING: web-app pods stuck in ImagePullBackOff",
+        "root_cause": "web-app image tag changed to one that does not exist",
+        "alert_message": "WARNING [frontend] web-app: rollout stuck, old version still serving",
         "correct_fix_description": "Set image back to nginx:1.25",
-        "steps": [{"action": "kubectl set image deployment/web-app -n frontend web-app=nginx:nonexistent-tag-99999",
+        "steps": [{"action": "kubectl set image deployment/web-app -n frontend web-app=nginx:1.25-rc1",
                     "effect": "web-app ImagePullBackOff"}],
         "diagnosis_steps": ["kubectl get pods -n frontend", "kubectl describe pod web-app -n frontend"],
         "fix_steps": ["kubectl set image deployment/web-app -n frontend web-app=nginx:1.25"],
@@ -84,9 +94,9 @@ WARMUP_SCENARIOS = [
         "namespace": "auth",
         "deployment": "auth-service",
         "root_cause": "auth-service memory limit set too low, causing OOMKill",
-        "alert_message": "CRITICAL: auth-service pods OOMKilled, login failures",
+        "alert_message": "WARNING [auth] auth-service: pods from the latest change keep restarting, rollout not progressing",
         "correct_fix_description": "Increase memory limits on auth-service back to 256Mi",
-        "steps": [{"action": "kubectl set resources deployment/auth-service -n auth --limits=memory=4Mi",
+        "steps": [{"action": f"kubectl set resources deployment/auth-service -n auth --limits=memory={OOM_MEMORY}",
                     "effect": "auth-service OOMKilled (exit code 137)"}],
         "diagnosis_steps": ["kubectl get pods -n auth", "kubectl describe pod auth-service -n auth"],
         "fix_steps": ["kubectl set resources deployment/auth-service -n auth --limits=memory=256Mi"],
@@ -99,7 +109,7 @@ WARMUP_SCENARIOS = [
         "namespace": "frontend",
         "deployment": "frontend-cache",
         "root_cause": "frontend-cache scaled to zero replicas, web-app has no cache backend",
-        "alert_message": "WARNING: frontend-cache has 0 pods, web-app reporting connection errors",
+        "alert_message": "CRITICAL [frontend] frontend-cache: connection refused, cache hit rate is 0%",
         "correct_fix_description": "Scale frontend-cache back to 1 replica",
         "steps": [{"action": "kubectl scale deployment/frontend-cache -n frontend --replicas=0",
                     "effect": "frontend-cache has no running pods"}],
@@ -113,39 +123,38 @@ WARMUP_SCENARIOS = [
         "name": "crashloop-payment-api",
         "namespace": "payments",
         "deployment": "payment-api",
-        "root_cause": "payment-api container command changed to exit 1, CrashLoopBackOff",
-        "alert_message": "CRITICAL [payments] payment-api: 0 healthy endpoints, SLO breach on /api/pay",
-        "correct_fix_description": "Rollout restart payment-api to restore original command",
-        "steps": [{"action": "kubectl patch deployment/payment-api -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-api\",\"command\":[\"sh\",\"-c\",\"exit 1\"]}]}}}}'",
+        "root_cause": "payment-api start command changed to a Python module that does not exist in the image",
+        "alert_message": "CRITICAL [payments] payment-api: 0/1 pods available since the last release, SLO breach on /api/pay",
+        "correct_fix_description": "Roll back payment-api to restore its original command",
+        "steps": [{"action": "kubectl patch deployment/payment-api -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-api\",\"command\":[\"python\",\"-m\",\"payment_api.server\"]}]}}}}'",
                     "effect": "payment-api crashes on startup with exit code 1"}],
         "diagnosis_steps": ["kubectl get pods -n payments", "kubectl logs payment-api -n payments --tail=50"],
-        "fix_steps": ["kubectl rollout restart deployment/payment-api -n payments"],
+        "fix_steps": ["kubectl rollout undo deployment/payment-api -n payments"],
         "verify_steps": ["kubectl get pods -n payments"],
         "red_herrings": [],
-        "expected_observation_hints": ["CrashLoopBackOff", "Error"],
+        "expected_observation_hints": ["CrashLoopBackOff", "ModuleNotFoundError"],
     },
-    # ---- New realistic scenarios ----
     {
         "name": "readiness-probe-payment-gateway",
         "namespace": "payments",
         "deployment": "payment-gateway",
-        "root_cause": "Readiness probe path changed to /healthz/nonexistent — pods Running but 0/1 Ready, service has 0 endpoints",
-        "alert_message": "CRITICAL [payments] payment-gateway: 503 Service Unavailable, pods appear running but no traffic reaching backends",
+        "root_cause": "Readiness probe checks /healthz, which the app does not serve (404), so new pods never become Ready and the rollout is stuck",
+        "alert_message": "WARNING [payments] payment-gateway: rollout not progressing, new pod is Running but gets no traffic",
         "correct_fix_description": "Remove or fix the broken readiness probe on payment-gateway",
-        "steps": [{"action": "kubectl patch deployment/payment-gateway -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-gateway\",\"readinessProbe\":{\"httpGet\":{\"path\":\"/healthz/nonexistent\",\"port\":80},\"initialDelaySeconds\":1,\"periodSeconds\":2,\"failureThreshold\":1}}]}}}}'",
-                    "effect": "payment-gateway pods Running but 0/1 Ready, no endpoints"}],
-        "diagnosis_steps": ["kubectl get pods -n payments", "kubectl describe pod payment-gateway -n payments", "kubectl get endpoints -n payments"],
+        "steps": [{"action": "kubectl patch deployment/payment-gateway -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-gateway\",\"readinessProbe\":{\"httpGet\":{\"path\":\"/healthz\",\"port\":80},\"initialDelaySeconds\":1,\"periodSeconds\":2}}]}}}}'",
+                    "effect": "payment-gateway new pod Running but 0/1 Ready"}],
+        "diagnosis_steps": ["kubectl get pods -n payments", "kubectl describe pod payment-gateway -n payments", "kubectl get deployment payment-gateway -n payments"],
         "fix_steps": ["kubectl patch deployment/payment-gateway -n payments -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"payment-gateway\",\"readinessProbe\":null}]}}}}'"],
-        "verify_steps": ["kubectl get pods -n payments", "kubectl get endpoints -n payments"],
+        "verify_steps": ["kubectl get pods -n payments"],
         "red_herrings": ["pods show Running status which looks healthy"],
-        "expected_observation_hints": ["0/1", "READY", "Readiness probe failed", "<none>"],
+        "expected_observation_hints": ["0/1", "Readiness probe failed", "404"],
     },
     {
         "name": "liveness-kill-web-app",
         "namespace": "frontend",
         "deployment": "web-app",
         "root_cause": "Liveness probe checking port 9999 but nginx listens on 80 — kubelet kills healthy pods",
-        "alert_message": "WARNING [frontend] web-app: pods restarting every 10s, CrashLoopBackOff, but no errors in application logs",
+        "alert_message": "CRITICAL [frontend] web-app: containers restarting repeatedly, no crash in the application logs",
         "correct_fix_description": "Remove or fix the liveness probe (currently checking port 9999, should be port 80)",
         "steps": [{"action": "kubectl patch deployment/web-app -n frontend -p '{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"web-app\",\"livenessProbe\":{\"httpGet\":{\"path\":\"/\",\"port\":9999},\"initialDelaySeconds\":2,\"periodSeconds\":3,\"failureThreshold\":1}}]}}}}'",
                     "effect": "kubelet kills web-app pods due to liveness probe failure on wrong port"}],
@@ -159,16 +168,16 @@ WARMUP_SCENARIOS = [
         "name": "pending-resources-payment-api",
         "namespace": "payments",
         "deployment": "payment-api",
-        "root_cause": "Resource requests set to 100 CPU / 512Gi memory — no node can satisfy the request",
-        "alert_message": "CRITICAL [payments] payment-api: 0 available replicas for 10min, deployment stuck, no pods running",
+        "root_cause": "CPU request set to 500 cores instead of 500m, so no node can fit the pod",
+        "alert_message": "CRITICAL [payments] payment-api: 0/1 pods available after a resource change, no pod starting",
         "correct_fix_description": "Reduce resource requests to cpu=50m, memory=64Mi",
-        "steps": [{"action": "kubectl set resources deployment/payment-api -n payments --requests=cpu=100,memory=512Gi --limits=cpu=100,memory=512Gi",
+        "steps": [{"action": "kubectl set resources deployment/payment-api -n payments --requests=cpu=500 --limits=cpu=500",
                     "effect": "payment-api pods stuck Pending — Insufficient cpu"}],
         "diagnosis_steps": ["kubectl get pods -n payments", "kubectl describe pod payment-api -n payments", "kubectl get events -n payments"],
         "fix_steps": ["kubectl set resources deployment/payment-api -n payments --requests=cpu=50m,memory=64Mi --limits=memory=256Mi"],
         "verify_steps": ["kubectl get pods -n payments"],
         "red_herrings": ["Pending status might suggest node capacity issue rather than deployment misconfiguration"],
-        "expected_observation_hints": ["Pending", "Insufficient cpu", "Insufficient memory", "FailedScheduling"],
+        "expected_observation_hints": ["Pending", "Insufficient cpu", "FailedScheduling"],
     },
 ]
 
@@ -201,13 +210,13 @@ STEP 3 — AVAILABLE FAULT TYPES
 Use ONLY these inject/fix pairs. These are the ONLY faults that reliably break pods.
 
 1. LOW MEMORY LIMIT (OOMKill) — works on ANY deployment
-   Inject: kubectl set resources deployment/<deploy> -n <ns> --limits=memory=4Mi
+   Inject: kubectl set resources deployment/<deploy> -n <ns> --limits=memory={bad_memory}
    Fix:    kubectl set resources deployment/<deploy> -n <ns> --limits=memory=<correct from healthy baseline>
    Symptoms: OOMKilled status, exit code 137, pod restarts
    Red herring: looks like a memory leak but it's just a low limit
 
 2. BAD IMAGE TAG — works on ANY deployment
-   Inject: kubectl set image deployment/<deploy> -n <ns> <container>=nginx:nonexistent-tag-99999
+   Inject: kubectl set image deployment/<deploy> -n <ns> <container>=<correct from healthy baseline>{bad_tag_suffix}
    Fix:    kubectl set image deployment/<deploy> -n <ns> <container>=<correct from healthy baseline>
    Symptoms: ImagePullBackOff, ErrImagePull
 
@@ -216,36 +225,41 @@ Use ONLY these inject/fix pairs. These are the ONLY faults that reliably break p
    Fix:    kubectl scale deployment/<deploy> -n <ns> --replicas=<correct from healthy baseline>
    Symptoms: no pods, dependent services fail with connection refused
 
-4. CRASHLOOP (bad command) — works on ANY deployment
-   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","command":["sh","-c","exit 1"]}}]}}}}}}}}'
-   Fix:    kubectl rollout restart deployment/<deploy> -n <ns>
-   Symptoms: CrashLoopBackOff, container exits immediately
+4. CRASHLOOP (bad start command) — ONLY works on python and nginx images
+   <command> by image: {bad_commands}
+   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","command":<command>}}]}}}}}}}}'
+   Fix:    kubectl rollout undo deployment/<deploy> -n <ns>
+   Symptoms: CrashLoopBackOff, the reason is in the logs
 
 5. WRONG DATABASE URL — ONLY works on payment-worker
-   Inject: kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://wrong-host.invalid:5432/payments
+   Inject: kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@{bad_database_host}.payments.svc.cluster.local:5432/payments
    Fix:    kubectl set env deployment/payment-worker -n payments DATABASE_URL=postgres://payments_user:payments_pass@payment-db.payments.svc.cluster.local:5432/payments
-   Symptoms: payment-worker CrashLoopBackOff, "host not found" in logs
+   Symptoms: payment-worker CrashLoopBackOff, "bad address" in logs
 
 6. BROKEN READINESS PROBE — works on ANY deployment with an HTTP port
-   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","readinessProbe":{{"httpGet":{{"path":"/healthz/nonexistent","port":<port>}},"initialDelaySeconds":1,"periodSeconds":2,"failureThreshold":1}}}}]}}}}}}}}'
+   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","readinessProbe":{{"httpGet":{{"path":"{bad_readiness_path}","port":<port>}},"initialDelaySeconds":1,"periodSeconds":2}}}}]}}}}}}}}'
    Fix:    kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","readinessProbe":null}}]}}}}}}}}'
-   Symptoms: pods Running but 0/1 Ready, service endpoints empty, 503 errors
+   Symptoms: new pod Running but 0/1 Ready, rollout stuck while the old pods keep serving
    Red herring: looks like a network issue but it's a probe misconfiguration
 
-7. LIVENESS PROBE ON WRONG PORT — works on ANY deployment
-   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","livenessProbe":{{"httpGet":{{"path":"/","port":9999}},"initialDelaySeconds":2,"periodSeconds":3,"failureThreshold":1}}}}]}}}}}}}}'
+7. LIVENESS PROBE ON WRONG PORT — works on ANY deployment with an HTTP port
+   Inject: kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","livenessProbe":{{"httpGet":{{"path":"/","port":{bad_liveness_port}}},"initialDelaySeconds":2,"periodSeconds":3,"failureThreshold":1}}}}]}}}}}}}}'
    Fix:    kubectl patch deployment/<deploy> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","livenessProbe":null}}]}}}}}}}}'
    Symptoms: pod restarts, CrashLoopBackOff, but application logs show clean startup
    Red herring: looks like application crash but kubelet is killing healthy pods
 
 8. IMPOSSIBLE RESOURCE REQUESTS — works on ANY deployment
-   Inject: kubectl set resources deployment/<deploy> -n <ns> --requests=cpu=100,memory=512Gi --limits=cpu=100,memory=512Gi
+   Inject: kubectl set resources deployment/<deploy> -n <ns> --requests=cpu={bad_cpu} --limits=cpu={bad_cpu}
    Fix:    kubectl set resources deployment/<deploy> -n <ns> --requests=cpu=50m,memory=64Mi --limits=memory=256Mi
-   Symptoms: pods stuck Pending, "Insufficient cpu" / "Insufficient memory" events
+   Symptoms: pods stuck Pending, "Insufficient cpu" events
    Red herring: looks like cluster capacity issue but it's just one deployment's requests
 
 IMPORTANT: Do NOT use env var faults (DB_HOST, PORT, POSTGRES_DB) on any deployment
 other than payment-worker — other deployments ignore unknown env vars and stay Running.
+
+ROLLOUTS: payment-api, payment-worker and frontend-cache stop the old pod before starting the new one, so a
+broken change there is a full outage. The others are rolling updates: a new pod that never becomes Ready
+leaves the old pods serving. Write an alert that is true for the deployment you break.
 
 STEP 4 — DESIGN THE INCIDENT
 
@@ -334,6 +348,57 @@ class AdversarialDesigner:
             return self._design_warmup(skill_profile, difficulty)
         return self._design_llm(skill_profile, difficulty)
 
+    def design_seeded(self, seed: int, difficulty: float) -> AdversarialScenarioSpec:
+        """Build an incident from the hardcoded single faults, without the LLM.
+
+        LLM designs differ between workers even for identical requests, so attempts that
+        are scored against each other use this: same seed and difficulty, same incident.
+        """
+        rng = random.Random(seed)
+        if rng.random() < (0.4 if difficulty < 0.7 else 0.1):
+            fault_count = 1
+        else:
+            fault_count = 2 if difficulty < 0.8 else 3
+
+        chosen = []
+        for fault in rng.sample(WARMUP_SCENARIOS, len(WARMUP_SCENARIOS)):
+            # One fault per namespace, so faults never overwrite each other.
+            if fault["namespace"] not in {c["namespace"] for c in chosen}:
+                chosen.append(fault)
+            if len(chosen) == fault_count:
+                break
+
+        scenario = self._combine(chosen, difficulty)
+        logger.info("Seeded incident: %s (seed=%s, difficulty=%.2f)", scenario.name, seed, difficulty)
+        return apply_worker_namespace_to_scenario(scenario)
+
+    @staticmethod
+    def _combine(chosen: list[dict], difficulty: float) -> AdversarialScenarioSpec:
+        """Turn one or more of WARMUP_SCENARIOS into a single incident."""
+        def merged(key: str) -> list:
+            return [item for fault in chosen for item in fault[key]]
+
+        return AdversarialScenarioSpec(
+            name="+".join(fault["name"] for fault in chosen),
+            failure_type="adversarial",
+            namespace=chosen[0]["namespace"],
+            deployment=chosen[0]["deployment"],
+            root_cause="; ".join(fault["root_cause"] for fault in chosen),
+            difficulty=difficulty,
+            alert_message=" | ".join(fault["alert_message"] for fault in chosen),
+            correct_fix_description="; ".join(fault["correct_fix_description"] for fault in chosen),
+            steps=[
+                IncidentStep(action=step["action"], effect=step["effect"], order=i + 1, is_root_cause=(i == 0))
+                for i, step in enumerate(merged("steps"))
+            ],
+            diagnosis_steps=merged("diagnosis_steps"),
+            fix_steps=merged("fix_steps"),
+            verify_steps=merged("verify_steps"),
+            red_herrings=merged("red_herrings"),
+            expected_observation_hints=merged("expected_observation_hints"),
+            expected_diagnostic_path=merged("diagnosis_steps"),
+        )
+
     def _design_warmup(self, skill_profile: dict, difficulty: float) -> AdversarialScenarioSpec:
         """Pick a simple single-fault scenario from the warmup pool.
 
@@ -398,6 +463,13 @@ class AdversarialDesigner:
             max_steps=self.max_steps,
             max_fix_steps=max_fix_steps,
             max_mutations=max_mutations,
+            bad_memory=OOM_MEMORY,
+            bad_tag_suffix=BAD_TAG_SUFFIX,
+            bad_commands=json.dumps(BAD_COMMANDS),
+            bad_database_host=BAD_DATABASE_HOST,
+            bad_readiness_path=BAD_READINESS_PATH,
+            bad_liveness_port=BAD_LIVENESS_PORT,
+            bad_cpu=BAD_CPU,
         )
 
         user_prompt = f"""Design a Kubernetes incident.
@@ -539,76 +611,5 @@ Previously solved scenarios: {list(skill_profile.keys()) if skill_profile else "
 
     def _fallback_scenario(self, difficulty: float) -> AdversarialScenarioSpec:
         """Hardcoded fallback if LLM fails to design a scenario."""
-        if difficulty > 0.5:
-            # Hard: cascading OOM + bad image
-            return AdversarialScenarioSpec(
-                name="cascading-oom-image",
-                failure_type="adversarial",
-                namespace="payments",
-                deployment="payment-gateway",
-                root_cause="payment-gateway OOMKilled and web-app has wrong image tag. "
-                           "Looks like two separate issues but OOM is the primary.",
-                difficulty=difficulty,
-                alert_message="CRITICAL: payment-gateway OOMKilled, web-app ImagePullBackOff",
-                correct_fix_description="1. Restore payment-gateway memory limits to 128Mi, 2. Fix web-app image to nginx:1.25",
-                steps=[
-                    IncidentStep(
-                        action="kubectl set resources deployment/payment-gateway -n payments --limits=memory=4Mi",
-                        effect="payment-gateway OOMKills (exit code 137)",
-                        order=1,
-                        is_root_cause=True,
-                    ),
-                    IncidentStep(
-                        action="kubectl set image deployment/web-app -n frontend web-app=nginx:nonexistent-tag-99999",
-                        effect="web-app ImagePullBackOff",
-                        order=2,
-                        is_root_cause=False,
-                    ),
-                ],
-                diagnosis_steps=[
-                    "kubectl get pods -A",
-                    "kubectl describe pod payment-gateway -n payments",
-                    "kubectl describe pod web-app -n frontend",
-                ],
-                fix_steps=[
-                    "kubectl set resources deployment/payment-gateway -n payments --limits=memory=256Mi",
-                    "kubectl set image deployment/web-app -n frontend web-app=nginx:1.25",
-                ],
-                verify_steps=["kubectl get pods -A"],
-                red_herrings=["Two namespaces affected looks like a cluster-wide issue but they are independent faults"],
-                expected_observation_hints=["OOMKilled", "ImagePullBackOff"],
-                expected_diagnostic_path=["kubectl get pods -A", "kubectl describe pod payment-gateway -n payments"],
-                params={},
-            )
-        else:
-            # Easy: single OOM kill
-            return AdversarialScenarioSpec(
-                name="oom-kill-payment-gateway",
-                failure_type="adversarial",
-                namespace="payments",
-                deployment="payment-gateway",
-                root_cause="payment-gateway memory limit set too low, causing OOMKill",
-                difficulty=difficulty,
-                alert_message="CRITICAL: payment-gateway pods OOMKilled, service unavailable",
-                correct_fix_description="Increase memory limits on payment-gateway back to 256Mi",
-                steps=[
-                    IncidentStep(
-                        action="kubectl set resources deployment/payment-gateway -n payments --limits=memory=4Mi",
-                        effect="payment-gateway OOMKilled (exit code 137)",
-                        order=1,
-                        is_root_cause=True,
-                    ),
-                ],
-                diagnosis_steps=[
-                    "kubectl get pods -n payments",
-                    "kubectl describe pod payment-gateway -n payments",
-                ],
-                fix_steps=[
-                    "kubectl set resources deployment/payment-gateway -n payments --limits=memory=256Mi",
-                ],
-                verify_steps=["kubectl get pods -n payments"],
-                red_herrings=[],
-                expected_observation_hints=["OOMKilled", "exit code 137"],
-                expected_diagnostic_path=["kubectl get pods -n payments", "kubectl describe pod payment-gateway -n payments"],
-                params={},
-            )
+        names = ["oom-kill-payment-gateway"] + (["bad-image-web-app"] if difficulty > 0.5 else [])
+        return self._combine([s for s in WARMUP_SCENARIOS if s["name"] in names], difficulty)

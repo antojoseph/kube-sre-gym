@@ -18,6 +18,9 @@ Key design choice: clean state + ONE injected fault per episode.
 from collections import defaultdict
 import logging
 import os
+import random
+
+from .constants import INJECTION_RETRY_AFTER
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,14 @@ DIFFICULTY_TIERS = [
 ]
 
 
+def judge_persona_for(difficulty: float) -> str:
+    if difficulty < 0.4:
+        return "junior"
+    if difficulty < 0.7:
+        return "senior"
+    return "principal"
+
+
 class CurriculumController:
     """
     Tracks agent skill across failure types.
@@ -72,14 +83,17 @@ class CurriculumController:
     over multiple episodes before advancing to the next tier.
     """
 
-    def __init__(self):
-        self.history = defaultdict(list)       # fault_type → [bool, bool, ...]
+    def __init__(self, rng=random):
+        self._rng = rng
+        self.history = defaultdict(list)       # fault_type → [success rate, ...]
         self.step_counts = defaultdict(list)    # fault_type → [int, int, ...]
         self.episode_rewards = []
         self.episode_count = 0
         self._tier_index = 0
         self._tier_episodes = 0  # episodes spent in current tier
         self._graduated = set()                # fault types the agent has mastered
+        self._picks = 0
+        self._skip_until = {}                  # fault_type → pick number from which it may be retried
 
         # Allow forcing minimum difficulty for eval (skips warmup tiers)
         self._min_difficulty = float(os.environ.get("EVAL_MIN_DIFFICULTY", "0.0"))
@@ -92,8 +106,11 @@ class CurriculumController:
             logger.info(f"Curriculum: forced min_difficulty={self._min_difficulty}, "
                         f"starting at tier={self.get_tier_name()}")
 
-    def record(self, failure_type: str, success: bool, steps: int, reward: float):
-        """Record episode outcome and check for mastery graduation."""
+    def record(self, failure_type: str, success: float, steps: float, reward: float):
+        """Record an outcome and check for mastery graduation.
+
+        success is a bool for a single episode, or the success rate of a whole GRPO group.
+        """
         self.history[failure_type].append(success)
         self.step_counts[failure_type].append(steps)
         self.episode_rewards.append(reward)
@@ -109,8 +126,20 @@ class CurriculumController:
                 self._graduated.add(failure_type)
                 logger.info(
                     f"Curriculum: agent MASTERED '{failure_type}' "
-                    f"({sum(recent)}/{len(recent)} success rate) — graduating"
+                    f"({sum(recent):g}/{len(recent)} success rate) — graduating"
                 )
+
+    def mark_unavailable(self, failure_type: str) -> None:
+        """Stop choosing a fault that failed to appear, for a while.
+
+        It never gets a result, so it would otherwise stay "untried" and be picked every time.
+        """
+        self._skip_until[failure_type] = self._picks + INJECTION_RETRY_AFTER
+        logger.error("Curriculum: fault '%s' could not be injected; skipping it for the next %s picks",
+                     failure_type, INJECTION_RETRY_AFTER)
+
+    def _is_available(self, failure_type: str) -> bool:
+        return self._picks >= self._skip_until.get(failure_type, 0)
 
     def _maybe_advance_tier(self):
         """Advance to the next difficulty tier if the agent is ready.
@@ -197,17 +226,13 @@ class CurriculumController:
           senior   (0.4-0.7) — standard scoring
           principal (> 0.7) — strict, penalizes inefficiency
         """
-        d = self.get_difficulty()
-        if d < 0.4:
-            return "junior"
-        elif d < 0.7:
-            return "senior"
-        return "principal"
+        return judge_persona_for(self.get_difficulty())
 
     def should_use_adversarial(self) -> bool:
         """Switch to adversarial LLM-designed scenarios when agent is ready."""
         return (self.get_difficulty() >= 0.6
-                and len(self._graduated) >= 2)
+                and len(self._graduated) >= 2
+                and self._is_available("adversarial"))
 
     def pick_fault_type(self) -> str | None:
         """
@@ -220,12 +245,12 @@ class CurriculumController:
 
         Returns None if adversarial mode should take over.
         """
-        import random
-
+        self._picks += 1
         if self.should_use_adversarial():
             return None  # signal: let adversarial designer handle it
 
         unlocked = self.get_unlocked_fault_types()
+        unlocked = [ft for ft in unlocked if self._is_available(ft)] or unlocked
         weak_spots = self.get_weak_spots()
 
         # Count how many times each fault type has been used
@@ -242,14 +267,14 @@ class CurriculumController:
 
         # Priority 1: untried fault types that are now unlocked — explore first
         if untried:
-            return random.choice(untried)
+            return self._rng.choice(untried)
 
         # Priority 2: target weak spots that are unlocked and not over-repeated
         weak_and_unlocked = [ft for ft in weak_spots
                              if ft in unlocked and ft != "adversarial"
                              and not _over_limit(ft)]
         if weak_and_unlocked:
-            return random.choice(weak_and_unlocked)
+            return self._rng.choice(weak_and_unlocked)
 
         # Priority 3: sample from unlocked, weighting non-graduated higher
         candidates = [ft for ft in unlocked
@@ -262,7 +287,7 @@ class CurriculumController:
 
         # Graduated types get 1x weight, non-graduated get 3x
         weights = [1 if ft in self._graduated else 3 for ft in candidates]
-        return random.choices(candidates, weights=weights, k=1)[0]
+        return self._rng.choices(candidates, weights=weights, k=1)[0]
 
     def get_stats(self) -> dict:
         """Full curriculum state for logging/debugging."""
@@ -281,3 +306,48 @@ class CurriculumController:
                 sum(self.episode_rewards[-10:]) / max(1, len(self.episode_rewards[-10:])), 3
             ),
         }
+
+
+class GroupFaultPlanner:
+    """Chooses one fault per GRPO group.
+
+    GRPO scores each attempt against the others in its group, which only means something if
+    they all faced the same fault. Each training process holds its own planner; they stay in
+    step because they share a seed and are given the same results in the same order.
+    """
+
+    def __init__(self, seed: int):
+        self._rng = random.Random(seed)
+        self.curriculum = CurriculumController(rng=self._rng)
+
+    def plan(self, num_groups: int) -> list[dict]:
+        """Return the env.reset() arguments for each group."""
+        return [
+            {
+                "seed": self._rng.randrange(2**31),
+                "fault_type": self.curriculum.pick_fault_type() or "adversarial",
+                "difficulty": self.curriculum.get_difficulty(),
+            }
+            for _ in range(num_groups)
+        ]
+
+    def record(self, plans: list[dict], episodes: list[dict], group_size: int) -> None:
+        """Count each group as one curriculum result, ignoring attempts that never started."""
+        for i, plan in enumerate(plans):
+            group = [
+                episode for episode in episodes[i * group_size:(i + 1) * group_size]
+                if episode["termination_reason"] not in ("reset_failed", "injection_failed")
+            ]
+            if not group:
+                if any(
+                    episode["termination_reason"] == "injection_failed"
+                    for episode in episodes[i * group_size:(i + 1) * group_size]
+                ):
+                    self.curriculum.mark_unavailable(plan["fault_type"])
+                continue
+            self.curriculum.record(
+                failure_type=plan["fault_type"],
+                success=sum(e["termination_reason"] == "resolved" for e in group) / len(group),
+                steps=sum(e["num_steps"] for e in group) / len(group),
+                reward=sum(e["total_reward"] for e in group) / len(group),
+            )

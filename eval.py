@@ -34,7 +34,7 @@ except ImportError:
     from agent_prompt import build_system_prompt
 
 try:
-    from .prompt_utils import strip_think_blocks
+    from .prompt_utils import parse_commands, strip_think_blocks
     from .rollout_transcript import (
         build_feedback_message_variants,
         build_invalid_output_message_variants,
@@ -44,7 +44,7 @@ try:
         is_qwen3_acc_thinking_template,
     )
 except ImportError:
-    from prompt_utils import strip_think_blocks
+    from prompt_utils import parse_commands, strip_think_blocks
     from rollout_transcript import (
         build_feedback_message_variants,
         build_invalid_output_message_variants,
@@ -65,24 +65,6 @@ logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = build_system_prompt()
 
 
-def parse_commands(text: str) -> list[str]:
-    """Extract kubectl/diagnose/fix commands from agent response."""
-    commands = []
-    seen = set()
-    for line in text.strip().split("\n"):
-        line = line.strip()
-        if line.startswith(("kubectl ", "diagnose:", "fix:")):
-            if line not in seen:
-                commands.append(line)
-                seen.add(line)
-        elif line.startswith(("- kubectl", "* kubectl", "> kubectl")):
-            cmd = line.lstrip("-*> ")
-            if cmd not in seen:
-                commands.append(cmd)
-                seen.add(cmd)
-        if len(commands) >= 2:
-            break
-    return commands
 # ============================================================
 # Training data cross-reference
 # ============================================================

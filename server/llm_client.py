@@ -15,6 +15,8 @@ import time
 
 logger = logging.getLogger(__name__)
 
+THINKING_TOKENS = 4000  # Claude thinks before it answers, and that counts towards max_tokens
+
 
 class LLMClient:
     """
@@ -36,13 +38,15 @@ class LLMClient:
 
     Anthropic mode env vars:
       ANTHROPIC_API_KEY — Anthropic API key
-      LLM_MODEL         — model name (default: claude-sonnet-4-20250514)
+      LLM_MODEL         — model name (default: claude-opus-5-6)
+      LLM_EFFORT        — how hard Claude thinks: low (default), medium, high. It has no temperature setting.
     """
 
     def __init__(self):
         self.backend = os.environ.get("LLM_BACKEND", "openai")
-        default_model = "claude-sonnet-4-20250514" if self.backend == "anthropic" else "Qwen/Qwen3-14B"
+        default_model = "claude-opus-5-6" if self.backend == "anthropic" else "Qwen/Qwen3-14B"
         self.model = os.environ.get("LLM_MODEL", default_model)
+        self.tokens = {"input": 0, "output": 0}  # Claude tokens used so far
 
         if self.backend == "anthropic":
             api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -52,7 +56,7 @@ class LLMClient:
                     "Set it via: export ANTHROPIC_API_KEY=sk-ant-..."
                 )
             from anthropic import Anthropic
-            self.client = Anthropic(api_key=api_key)
+            self.client = Anthropic(api_key=api_key, timeout=120, max_retries=8)
             logger.info(f"LLM backend: Anthropic ({self.model})")
         elif self.backend == "hf":
             from huggingface_hub import InferenceClient
@@ -72,7 +76,7 @@ class LLMClient:
     def chat(self, system: str, user: str, temperature: float = 0.3, max_tokens: int = 1024) -> str:
         """Send a chat completion request. Returns the raw response text."""
         if self.backend == "anthropic":
-            return self._chat_anthropic(system, user, temperature, max_tokens)
+            return self._chat_anthropic(system, user, max_tokens)
         elif self.backend == "hf":
             return self._chat_hf(system, user, temperature, max_tokens)
         return self._chat_openai(system, user, temperature, max_tokens)
@@ -96,32 +100,20 @@ class LLMClient:
             raw = fence_match.group(1).strip()
         return json.loads(raw)
 
-    def _chat_anthropic(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
-        """Call Anthropic API with retry on transient errors."""
-        from anthropic import APIStatusError, RateLimitError
-
-        for attempt in range(3):
-            try:
-                response = self.client.messages.create(
-                    model=self.model,
-                    system=system,
-                    messages=[{"role": "user", "content": user}],
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-                return response.content[0].text
-            except RateLimitError:
-                wait = 2 ** attempt
-                logger.warning(f"Anthropic rate limited, retrying in {wait}s...")
-                time.sleep(wait)
-            except APIStatusError as e:
-                if e.status_code >= 500 and attempt < 2:
-                    wait = 2 ** attempt
-                    logger.warning(f"Anthropic server error ({e.status_code}), retrying in {wait}s...")
-                    time.sleep(wait)
-                else:
-                    raise
-        raise RuntimeError("Anthropic API failed after 3 retries")
+    def _chat_anthropic(self, system: str, user: str, max_tokens: int) -> str:
+        """Call the Claude API. The SDK retries rate limits, server errors and dropped connections itself."""
+        response = self.client.messages.create(
+            model=self.model,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            max_tokens=max_tokens + THINKING_TOKENS,
+            output_config={"effort": os.environ.get("LLM_EFFORT", "low")},
+        )
+        self.tokens["input"] += response.usage.input_tokens
+        self.tokens["output"] += response.usage.output_tokens
+        if response.stop_reason != "end_turn":
+            raise RuntimeError(f"Claude stopped early: {response.stop_reason}")
+        return "".join(block.text for block in response.content if block.type == "text")
 
     def _chat_hf(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
         response = self.client.chat_completion(

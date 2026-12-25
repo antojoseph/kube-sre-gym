@@ -11,24 +11,38 @@ Modes (set via GYM_MODE env var):
 import json
 import os
 import logging
+import re
 import time
 from uuid import uuid4
 
 from openenv.core.env_server.interfaces import Environment
-from .constants import MAX_STEPS, INJECT_VISIBILITY_MAX_POLLS, INJECT_VISIBILITY_INTERVAL, HEALTHY_STATE
+from .constants import (
+    HEALTHY_STATE,
+    INJECT_VISIBILITY_INTERVAL,
+    INJECT_VISIBILITY_MAX_POLLS,
+    MAX_STEPS,
+    RECOVERY_IDLE_POLLS,
+    RECOVERY_MAX_POLLS,
+    ROLLOUT_PENDING,
+    STABLE_POLLS,
+)
 
 try:
-    from ..models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
+    from ..models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState, unresolved_reward
 except ImportError:
-    from models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState
+    from models import KubeSreGymAction, KubeSreGymObservation, KubeSreGymState, unresolved_reward
 
 from .llm_client import LLMClient
 from .k8s_backend import K8sBackend
 from .scenario_generator import ScenarioGenerator
-from .curriculum import CurriculumController
+from .curriculum import CurriculumController, judge_persona_for
 from .judge import LLMJudge, AdversarialJudge
 from .adversarial_designer import AdversarialDesigner
-from .worker_namespace import extract_command_namespace, rewrite_worker_command
+from .worker_namespace import (
+    apply_worker_namespace_to_scenario,
+    extract_command_namespace,
+    rewrite_worker_command,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +73,8 @@ class KubeSreGymEnvironment(Environment):
 
     SUPPORTS_CONCURRENT_SESSIONS: bool = False
 
+    _judged_fixes = 0  # successful fixes made when the judge last ruled on a recovery
+
     def __init__(self):
         try:
             logger.info("Initializing KubeSreGymEnvironment...")
@@ -81,29 +97,46 @@ class KubeSreGymEnvironment(Environment):
             self.designer = AdversarialDesigner(llm, self.backend, max_steps=self.max_steps)
             self.generator = ScenarioGenerator(llm, mode=os.environ.get("GENERATOR_MODE", "simple"))
 
+            self._standard_judge = LLMJudge(llm)
+            self._adversarial_judge = AdversarialJudge(llm)
+            self.judge = self._standard_judge
             if self.mode == "adversarial":
-                self.judge = AdversarialJudge(llm)
                 logger.info("GYM_MODE=adversarial — LLM designs multi-step incidents")
             else:
-                self.judge = LLMJudge(llm)
                 logger.info("GYM_MODE=standard — curriculum-driven single-fault injection")
             logger.info("KubeSreGymEnvironment initialized successfully")
         except Exception as e:
             logger.error(f"FATAL: KubeSreGymEnvironment.__init__ failed: {e}", exc_info=True)
             raise
 
-    def reset(self) -> KubeSreGymObservation:
+    def reset(
+        self,
+        seed: int | None = None,
+        fault_type: str | None = None,
+        difficulty: float | None = None,
+    ) -> KubeSreGymObservation:
+        """Start an episode.
+
+        By default this worker's own curriculum picks the fault. Given all three arguments,
+        every worker produces the same incident, so their episodes can be compared.
+        """
+        if len({value is None for value in (seed, fault_type, difficulty)}) != 1:
+            raise ValueError("Pass seed, fault_type and difficulty together, or none of them")
         logger.info("reset() called — resetting cluster...")
         try:
-            return self._do_reset()
-        except (ResetFailedError, InjectionFailedError) as e:
+            return self._do_reset(seed, fault_type, difficulty)
+        except InjectionFailedError as e:
+            logger.error("reset() failed: %s", e)
+            self.curriculum.mark_unavailable(self.scenario.failure_type)
+            raise
+        except ResetFailedError as e:
             logger.warning("reset() failed: %s", e)
             raise
         except Exception as e:
             logger.error(f"FATAL: reset() failed: {e}", exc_info=True)
             raise
 
-    def _do_reset(self) -> KubeSreGymObservation:
+    def _do_reset(self, seed=None, fault_type=None, difficulty=None) -> KubeSreGymObservation:
         # If there's an active episode that wasn't marked done, log it as abandoned
         if self._step_count > 0 and self.scenario and self.history:
             track_type = self.scenario.failure_type
@@ -127,35 +160,44 @@ class KubeSreGymEnvironment(Environment):
         self._fault_visible = False
 
         skill_profile = self.curriculum.get_skill_profile()
-        difficulty = self.curriculum.get_difficulty()
+        if difficulty is None:
+            difficulty = self.curriculum.get_difficulty()
+            wants_adversarial = self.curriculum.should_use_adversarial()
+        else:
+            wants_adversarial = fault_type == "adversarial"
+        # Fixed for the whole episode, so results recorded meanwhile cannot change its scoring
+        self._difficulty = difficulty
+        self._persona = judge_persona_for(difficulty)
 
         # Step 2: Curriculum decides what fault to inject
-        use_adversarial = (self.mode == "adversarial"
-                           or self.curriculum.should_use_adversarial())
+        use_adversarial = self.mode == "adversarial" or wants_adversarial
+        self.judge = self._adversarial_judge if use_adversarial else self._standard_judge
 
         if use_adversarial:
             # Adversarial: LLM designs a targeted compound incident
             logger.info(f"Episode {self.curriculum.episode_count + 1}: "
                         f"adversarial mode (difficulty={difficulty:.2f}, "
                         f"weak_spots={self.curriculum.get_weak_spots()})")
-            self.scenario = self.designer.design(skill_profile, difficulty)
+            if seed is None:
+                self.scenario = self.designer.design(skill_profile, difficulty)
+            else:
+                self.scenario = self.designer.design_seeded(seed, difficulty)
             self._inject_current_scenario(use_adversarial=True)
             if getattr(self.scenario, '_inject_success_count', 0) == 0:
                 logger.warning("LLM scenario injection failed — using fallback")
-                self.scenario = self.designer._fallback_scenario(difficulty)
+                self.scenario = apply_worker_namespace_to_scenario(
+                    self.designer._fallback_scenario(difficulty)
+                )
                 self._inject_current_scenario(use_adversarial=True)
-            # Switch to stricter judge for adversarial
-            if not isinstance(self.judge, AdversarialJudge):
-                self.judge = AdversarialJudge(LLMClient())
         else:
             # Standard: curriculum picks ONE fault type, inject into clean cluster
-            fault_type = self.curriculum.pick_fault_type()
+            fault_type = fault_type or self.curriculum.pick_fault_type()
             logger.info(f"Episode {self.curriculum.episode_count + 1}: "
                         f"standard mode, fault='{fault_type}' "
                         f"(difficulty={difficulty:.2f}, "
                         f"graduated={self.curriculum.get_graduated()})")
             self.scenario = self.generator.generate(
-                skill_profile, difficulty, fault_type_hint=fault_type
+                skill_profile, difficulty, fault_type_hint=fault_type, seed=seed
             )
             self._inject_current_scenario(use_adversarial=False)
 
@@ -180,6 +222,7 @@ class KubeSreGymEnvironment(Environment):
 
         self._step_count = 0
         self.history = []
+        self._judged_fixes = 0
         self._state = KubeSreGymState(
             episode_id=str(uuid4()),
             step_count=0,
@@ -187,11 +230,12 @@ class KubeSreGymEnvironment(Environment):
             incident_type=self.scenario.failure_type,
             root_cause=self.scenario.root_cause,
             correct_fix=self.scenario.correct_fix_description,
-            judge_persona=self.curriculum.get_judge_persona(),
+            judge_persona=self._persona,
             curriculum_stats=self.curriculum.get_stats(),
         )
 
-        persona = self.curriculum.get_judge_persona()
+        persona = self._persona
+        self._start_health = self._target_health(self.backend.check_health_detailed())
 
         # Initial observation: worker-local snapshot with events scoped to the active incident.
         cluster_summary = self._build_cluster_summary(include_events=True)
@@ -260,61 +304,116 @@ class KubeSreGymEnvironment(Environment):
     def _inject_current_scenario(self, use_adversarial: bool) -> None:
         if use_adversarial:
             self.designer.inject(self.scenario)
-        else:
+            return
+        try:
             self.backend.inject_failure(self.scenario.failure_type, self.scenario.params)
+        except Exception as e:
+            raise InjectionFailedError(
+                f"INJECTION_FAILED: fault '{self.scenario.failure_type}' on "
+                f"{self.scenario.deployment} in '{self.scenario.namespace}' was refused: {e}"
+            ) from e
 
     @staticmethod
-    def _fault_matches_visibility_signal(fault_type: str, info: dict) -> bool:
-        status = info.get("status", "")
-        ready = info.get("ready", True)
-        restarts = int(info.get("restarts", 0) or 0)
-        oom_killed = bool(info.get("oom_killed", False))
+    def _pods_of(health: dict, namespace: str, deployment: str) -> list[dict]:
+        return [
+            info for name, info in health.get(namespace, {}).items()
+            if name.startswith(f"{deployment}-") and info["status"] != "Terminating"
+        ]
 
-        if fault_type == "readiness_probe":
-            return status == "Running" and not ready
-        if fault_type == "oom_kill":
-            return oom_killed or restarts > 0 or status not in ("Running", "Completed")
-        if fault_type in {"crashloop", "bad_config", "liveness_kill"}:
-            return restarts > 0 or status not in ("Running", "Completed")
-        if fault_type in {"image_pull", "stuck_rollout", "pending_resources", "node_taint"}:
-            return status not in ("Running", "Completed")
-        return status not in ("Running", "Completed")
+    @staticmethod
+    def _pod_is_healthy(info: dict) -> bool:
+        return info["status"] == "Completed" or (info["status"] == "Running" and info.get("ready", True))
+
+    @staticmethod
+    def _desired_replicas(namespace: str, deployment: str) -> int:
+        return HEALTHY_STATE.get(namespace, {}).get(deployment, {}).get("replicas", 1)
+
+    def _fault_is_visible(self, health: dict) -> bool:
+        """Whether every deployment the incident broke shows the symptom of its fault."""
+        fault = self.scenario.failure_type
+        for namespace, deployment in self._fault_targets():
+            pods = self._pods_of(health, namespace, deployment)
+            missing = len(pods) < self._desired_replicas(namespace, deployment)
+            if fault == "scale_zero":
+                visible = not pods
+            elif fault == "resource_quota":
+                visible = missing
+            elif fault == "adversarial":
+                # Every new pod is unready while it starts, so that alone only proves a broken readiness probe
+                normal = {"ContainerCreating", "PodInitializing", "Completed"}
+                if not any("readinessProbe" in step.action for step in self.scenario.steps):
+                    normal.add("Running")
+                visible = missing or any(
+                    p["restarts"] or not (self._pod_is_healthy(p) or p["status"] in normal) for p in pods
+                )
+            elif fault == "readiness_probe":
+                visible = any(p["status"] == "Running" and not p["ready"] for p in pods)
+            elif fault == "oom_kill":
+                visible = any(p["oom_killed"] for p in pods)
+            elif fault in ("image_pull", "stuck_rollout"):
+                visible = any(p["status"] in ("ErrImagePull", "ImagePullBackOff") for p in pods)
+            elif fault in ("pending_resources", "node_taint"):
+                visible = any(p["status"] == "Pending" for p in pods)
+            else:  # crashloop, bad_config, liveness_kill
+                visible = any(p["restarts"] for p in pods)
+            if not visible:
+                return False
+        return True
 
     def _wait_for_fault_visible(self) -> bool:
-        """Poll until the injected fault is observable in the affected namespace."""
-        fault_type = self.scenario.failure_type if self.scenario else ""
-        affected_ns = self.scenario.namespace if self.scenario else None
-
-        # resource_quota doesn't crash existing pods, just blocks new ones
-        # scale_zero removes all pods — check for 0 pods instead of unhealthy
-        if fault_type in ("resource_quota", "scale_zero", "adversarial"):
-            time.sleep(3)
-            return True
-
-        for i in range(INJECT_VISIBILITY_MAX_POLLS):
-            health = self.backend.check_health_detailed()
-            # Only check the affected namespace
-            if affected_ns and affected_ns in health:
-                check_health = {affected_ns: health[affected_ns]}
-            else:
-                check_health = health
-
-            visible = [
-                f"{ns}/{pod}"
-                for ns, pods in check_health.items()
-                for pod, info in pods.items()
-                if self._fault_matches_visibility_signal(fault_type, info)
-            ]
-            if visible:
-                logger.info("Fault visible after %s polls: %s", i + 1, visible[:3])
+        """Poll until the injected fault stays observable for several checks in a row."""
+        steady = 0
+        for _ in range(INJECT_VISIBILITY_MAX_POLLS):
+            steady = steady + 1 if self._fault_is_visible(self.backend.check_health_detailed()) else 0
+            if steady == STABLE_POLLS:
                 return True
             time.sleep(INJECT_VISIBILITY_INTERVAL)
-
         logger.warning(
-            f"Fault '{fault_type}' not visible after {INJECT_VISIBILITY_MAX_POLLS} polls "
-            f"({INJECT_VISIBILITY_MAX_POLLS * INJECT_VISIBILITY_INTERVAL}s)"
+            "Fault '%s' not visible after %s checks", self.scenario.failure_type, INJECT_VISIBILITY_MAX_POLLS
         )
         return False
+
+    def _wait_for_recovery(self, max_polls: int) -> tuple[bool, dict, str]:
+        """Poll until the incident is repaired and stays so for several checks in a row.
+
+        Returns whether it recovered, the last pod health seen, and a one-line summary.
+        """
+        targets = self._fault_targets()
+        namespaces = {namespace for namespace, _ in targets}
+        expected = sum(d["replicas"] for ns in namespaces for d in HEALTHY_STATE.get(ns, {}).values())
+        steady, previous = 0, None
+        idle, last_seen = 0, None
+        for poll in range(max_polls):
+            if poll:
+                time.sleep(1)
+            health = self.backend.check_health_detailed()
+            pods = {
+                f"{ns}/{name}": info for ns in namespaces for name, info in health.get(ns, {}).items()
+            }
+            healthy = sum(self._pod_is_healthy(info) for info in pods.values())
+            problems = {self.backend.deployment_problem(*target) for target in targets} - {None}
+            restarts = {name: info["restarts"] for name, info in pods.items()}
+            good = not problems and healthy == len(pods) and healthy >= expected
+            steady = steady + 1 if good and restarts == (previous or restarts) else int(good)
+            previous = restarts
+            summary = f"{healthy}/{expected} expected pods healthy."
+            if steady == STABLE_POLLS:
+                return True, health, summary
+            if good:
+                continue
+            if max_polls <= STABLE_POLLS:
+                break  # only a quick look
+            # A rolling update replaces pods one at a time, so any pod appearing, leaving or turning ready is progress.
+            seen = {name: self._pod_is_healthy(info) for name, info in pods.items()}
+            moving = seen != last_seen or any(
+                info["status"] in ("ContainerCreating", "PodInitializing", "Terminating") for info in pods.values()
+            )
+            idle, last_seen = 0 if moving else idle + 1, seen
+            if poll >= STABLE_POLLS and problems - {ROLLOUT_PENDING}:
+                break  # a fault is still in the spec, so waiting cannot help
+            if idle >= RECOVERY_IDLE_POLLS:
+                break
+        return False, health, summary
 
     @staticmethod
     def _command_failed(output: str) -> bool:
@@ -361,6 +460,56 @@ class KubeSreGymEnvironment(Environment):
                 return entry
         return None
 
+    def _fault_targets(self) -> list[tuple[str, str]]:
+        """(namespace, deployment) of everything the current incident broke."""
+        targets = []
+        for incident_step in getattr(self.scenario, "steps", None) or []:
+            match = re.search(r"deployment[/ ]([a-z0-9-]+)", incident_step.action)
+            if match:
+                namespace = extract_command_namespace(incident_step.action) or self.scenario.namespace
+                targets.append((namespace, match.group(1)))
+        return targets or [(self.scenario.namespace, self.scenario.deployment)]
+
+    def _target_health(self, health: dict) -> dict[tuple[str, str], float]:
+        """Share of each broken deployment's pods that are up. A pod that has restarted is not."""
+        shares = {}
+        for namespace, deployment in self._fault_targets():
+            pods = self._pods_of(health, namespace, deployment)
+            healthy = sum(self._pod_is_healthy(info) and not info["restarts"] for info in pods)
+            desired = self._desired_replicas(namespace, deployment)
+            shares[namespace, deployment] = healthy / max(desired, len(pods))
+        return shares
+
+    def _progress(self, history: list[dict]) -> float:
+        """How far the agent got, from cluster state and commands run rather than judge opinion.
+
+        Per broken deployment: 0.2 for inspecting it, 0.2 for changing it, 0.6 for its pods recovering.
+        """
+        fault = self.scenario.failure_type
+        health = self._target_health(self.backend.check_health_detailed())
+        total = 0.0
+        for (namespace, deployment), share in health.items():
+            inspected = changed = False
+            for entry in history:
+                command = entry["command"]
+                if not entry["command_succeeded"]:
+                    continue
+                on_target = entry["command_namespace"] == namespace and deployment in command
+                if entry["mutating"]:
+                    changed = changed or on_target or (
+                        fault == "node_taint" and "kubectl taint " in command
+                    ) or (
+                        fault == "resource_quota"
+                        and entry["command_namespace"] == namespace
+                        and "resourcequota" in command
+                    )
+                elif on_target and re.search(r"kubectl (describe|logs) ", command):
+                    inspected = True
+            start = self._start_health.get((namespace, deployment), 0.0)
+            recovered = max(0.0, (share - start) / (1 - start)) if changed and start < 1 else 0.0
+            total += 0.2 * inspected + 0.2 * changed + 0.6 * recovered
+        return min(1.0, total / len(health))
+
     def step(self, action: KubeSreGymAction) -> KubeSreGymObservation:
         self._step_count += 1
         self._state.step_count = self._step_count
@@ -385,8 +534,7 @@ class KubeSreGymEnvironment(Environment):
         # This ensures the post-fix health check runs when the agent applies a fix
         _MUTATION_PATTERNS = ("kubectl set ", "kubectl patch ", "kubectl scale ",
                               "kubectl rollout restart", "kubectl rollout undo",
-                              "kubectl taint ", "kubectl delete networkpolicy",
-                              "kubectl delete resourcequota")
+                              "kubectl taint ", "kubectl delete ")
         is_mutating = any(exec_cmd.startswith(p) for p in _MUTATION_PATTERNS)
         if not is_fix and is_mutating:
             is_fix = True
@@ -404,7 +552,7 @@ class KubeSreGymEnvironment(Environment):
 
         # Penalize repeated commands — escalating penalty + circuit breaker at 3x
         repeat_count = sum(1 for h in self.history if h["command"] == canonical_cmd)
-        persona = self.curriculum.get_judge_persona()
+        persona = self._persona
         command_namespace = extract_command_namespace(exec_cmd if exec_cmd.startswith("kubectl") else canonical_cmd)
         command_succeeded = not self._command_failed(output)
 
@@ -452,122 +600,80 @@ class KubeSreGymEnvironment(Environment):
         done = False
         termination_reason = ""
 
-        if is_fix:
-            # Wait for rollout to progress (set/rollout/patch are async)
-            STARTING_STATES = ("ContainerCreating", "PodInitializing")
-            affected_ns = self.scenario.namespace if self.scenario else None
-            is_adversarial = (self.scenario and self.scenario.failure_type == "adversarial")
-            is_multi_fault = (is_adversarial
-                              and hasattr(self.scenario, 'steps')
-                              and len(getattr(self.scenario, 'steps', [])) > 1)
-
-            # Snapshot restart counts BEFORE waiting — any increase = flapping
-            pre_health = self.backend.check_health_detailed()
-            pre_restarts = {}
-            for ns, pods in pre_health.items():
-                for pod_name, info in pods.items():
-                    pre_restarts[f"{ns}/{pod_name}"] = info["restarts"]
-
-            for poll in range(10):
-                time.sleep(3)
-                health = self.backend.check_health_detailed()
-                if is_multi_fault:
-                    check_health = health
-                elif affected_ns and affected_ns in health:
-                    check_health = {affected_ns: health[affected_ns]}
+        is_multi_fault = len(self._fault_targets()) > 1
+        fixes = sum(h["mutating"] and h["command_succeeded"] for h in self.history + [current_history_entry])
+        # Kubernetes can finish recovering after the wait that followed the fix, so while a recovery
+        # has not been judged yet, look again after every other command too.
+        if is_fix or fixes > self._judged_fixes:
+            all_healthy, health, health_summary = self._wait_for_recovery(
+                RECOVERY_MAX_POLLS if is_fix else STABLE_POLLS
+            )
+            if all_healthy:
+                snapshot_lines = ["NAMESPACE    NAME    STATUS    RESTARTS"]
+                for ns, pods in health.items():
+                    for pname, info in pods.items():
+                        snapshot_lines.append(
+                            f"{ns}    {pname}    {info['status']}    {info['restarts']}"
+                        )
+                cluster_snapshot = "\n".join(snapshot_lines)
+                latest_mutation = self._latest_successful_mutating_entry(current_history_entry)
+                # Taints are cluster-scoped, and multi-fault incidents span namespaces, so the
+                # namespace of the last fix says nothing about either.
+                targets_incident = latest_mutation is not None and (
+                    is_multi_fault
+                    or latest_mutation.get("command_namespace") == self.scenario.namespace
+                    or (
+                        self.scenario.failure_type == "node_taint"
+                        and "kubectl taint " in latest_mutation["command"]
+                    )
+                )
+                if not self._fault_visible:
+                    judge_resolved = False
+                    judge_reason = "Injected fault never became visible, so the resolution cannot be trusted."
+                elif latest_mutation is None:
+                    judge_resolved = False
+                    judge_reason = "No successful mutating fix command was recorded."
+                elif not targets_incident:
+                    judge_resolved = False
+                    judge_reason = (
+                        f"Latest successful fix targeted namespace "
+                        f"{latest_mutation.get('command_namespace')!r}, expected {self.scenario.namespace!r}."
+                    )
+                elif is_fix and self._command_failed(output):
+                    judge_resolved = False
+                    judge_reason = "Latest fix command returned an error."
                 else:
-                    check_health = health
-
-                all_pods = [
-                    (f"{ns}/{name}", info)
-                    for ns, pods in check_health.items()
-                    for name, info in pods.items()
-                ]
-                total_count = len(all_pods)
-                # Pods must be both Running AND Ready (not just Running).
-                # A pod with a broken readiness probe is Running but not Ready.
-                healthy_count = sum(
-                    1 for _, info in all_pods
-                    if (info["status"] == "Completed") or
-                       (info["status"] == "Running" and info.get("ready", True))
-                )
-                starting_count = sum(1 for _, info in all_pods
-                                     if info["status"] in STARTING_STATES)
-                restarts_increased = any(
-                    info["restarts"] > pre_restarts.get(key, 0)
-                    for key, info in all_pods
-                )
-
-                expected_pods = 0
-                for ns, deploys in HEALTHY_STATE.items():
-                    if is_multi_fault or ns == affected_ns or affected_ns is None:
-                        if ns in check_health:
-                            expected_pods += sum(d["replicas"] for d in deploys.values())
-
-                all_healthy = (healthy_count >= expected_pods
-                               and healthy_count == total_count
-                               and total_count > 0
-                               and not restarts_increased)
-
-                if all_healthy:
-                    break
-                if starting_count == 0 and poll >= 3:
-                    break
-
-                if all_healthy:
-                    snapshot_lines = ["NAMESPACE    NAME    STATUS    RESTARTS"]
-                    for ns, pods in health.items():
-                        for pname, info in pods.items():
-                            snapshot_lines.append(
-                                f"{ns}    {pname}    {info['status']}    {info['restarts']}"
-                            )
-                    cluster_snapshot = "\n".join(snapshot_lines)
-                    latest_mutation = self._latest_successful_mutating_entry(current_history_entry)
-                    if not self._fault_visible:
-                        judge_resolved = False
-                        judge_reason = "Injected fault never became visible, so the resolution cannot be trusted."
-                    elif latest_mutation is None:
-                        judge_resolved = False
-                        judge_reason = "No successful mutating fix command was recorded."
-                    elif latest_mutation.get("command_namespace") != self.scenario.namespace:
-                        judge_resolved = False
-                        judge_reason = (
-                            f"Latest successful fix targeted namespace "
-                            f"{latest_mutation.get('command_namespace')!r}, expected {self.scenario.namespace!r}."
-                        )
-                    elif self._command_failed(output):
-                        judge_resolved = False
-                        judge_reason = "Latest fix command returned an error."
-                    else:
-                        judge_resolved, judge_reason = self.judge.verify_resolution(
-                            self.scenario,
-                            self.history + [{
-                                "step": self._step_count,
-                                "command": canonical_cmd,
-                                "output": output[:200],
-                            }],
-                            cluster_snapshot,
-                        )
-                    if judge_resolved:
-                        done = True
-                        termination_reason = "resolved"
-                        difficulty = self.curriculum.get_difficulty()
-                        base_bonus = 1.0 + difficulty * 2.0
+                    self._judged_fixes = fixes
+                    judge_resolved, judge_reason = self.judge.verify_resolution(
+                        self.scenario,
+                        self.history + [{
+                            "step": self._step_count,
+                            "command": canonical_cmd,
+                            "output": output[:200],
+                        }],
+                        cluster_snapshot,
+                    )
+                if judge_resolved:
+                    done = True
+                    termination_reason = "resolved"
+                    base_bonus = 1.0 + self._difficulty * 2.0
                     efficiency = base_bonus + 2.0 * (1.0 - self._step_count / self.max_steps)
                     reward += efficiency
                     feedback = f"Incident resolved! All pods healthy. (bonus: +{efficiency:.1f})"
                 else:
                     feedback += f" Pods appear healthy but fix not confirmed: {judge_reason}"
-            else:
-                feedback += f" Fix applied. {healthy_count}/{expected_pods} expected pods healthy."
+            elif is_fix:
+                feedback += f" Fix applied. {health_summary}"
 
-        if self._step_count >= self.max_steps:
+        progress = 1.0 if done else self._progress(self.history + [current_history_entry])
+
+        if not done and self._step_count >= self.max_steps:
             done = True
             termination_reason = "timeout"
-            # Wipe out accumulated per-step rewards — failed episode should be net negative.
-            # This ensures GRPO gets a clear negative signal for unresolved incidents.
-            raw_sum = sum(h["reward"] for h in self.history) + reward
-            reward -= raw_sum + 2.0  # net total will be -2.0
+            # Replace the accumulated per-step rewards: a failed episode is always net negative,
+            # but less so the closer it got, so failed attempts can still be told apart.
+            earlier = sum(h["reward"] for h in self.history)
+            reward = unresolved_reward(progress) - earlier
             feedback = "Timeout -- incident remains unresolved."
 
         current_history_entry["reward"] = reward
@@ -617,7 +723,7 @@ class KubeSreGymEnvironment(Environment):
                     "resolved": resolved,
                     "steps": episode_steps,
                     "total_reward": total_reward,
-                    "difficulty": self.curriculum.get_difficulty(),
+                    "difficulty": self._difficulty,
                     "tier": self.curriculum.get_tier_name(),
                     "alert": self.scenario.alert_message,
                     "root_cause": self.scenario.root_cause,
@@ -651,6 +757,7 @@ class KubeSreGymEnvironment(Environment):
             done=done,
             reward=reward,
             termination_reason=termination_reason,
+            progress=progress,
         )
 
     @property

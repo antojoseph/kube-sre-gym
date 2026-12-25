@@ -36,20 +36,23 @@ DIAGNOSIS GUIDE — match the symptoms to the fix:
 
   ImagePullBackOff / ErrImagePull:
     kubectl set image deployment/<name> -n <ns> <container>=<correct-image>
-    Images: payment-gateway=nginx:1.25, web-app=nginx:1.25, auth-service=nginx:1.25, payment-api=python:3.11-slim, redis=redis:7
+    Images: payment-gateway=nginx:1.25, web-app=nginx:1.25, auth-service=nginx:1.25, payment-api=python:3.11-slim, frontend-cache: redis=redis:7
 
-  CrashLoopBackOff (exit code 1, bad command):
-    kubectl rollout restart deployment/<name> -n <ns>
+  CrashLoopBackOff (exit code 1, logs show a missing module or config file):
+    The bad command is saved in the deployment, so a restart keeps it. Roll back instead:
+    kubectl rollout undo deployment/<name> -n <ns>
+    If the deployment changed again since (even a restart), choose the last good revision instead:
+    kubectl rollout history deployment/<name> -n <ns>
+    kubectl rollout undo deployment/<name> -n <ns> --to-revision=N
 
-  CrashLoopBackOff (logs show "Liveness probe failed" in events, but app logs are clean):
+  Pods keep restarting (events show "Liveness probe failed", but app logs are clean):
     The liveness probe is wrong, not the app. Remove or fix it:
     kubectl patch deployment/<name> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","livenessProbe":null}}]}}}}}}}}'
 
-  Running but 0/1 READY (readiness probe failing, service has no endpoints):
-    kubectl get endpoints -n <ns>              (confirm <none>)
+  Running but 0/1 READY (events show "Readiness probe failed", new pod gets no traffic):
     kubectl patch deployment/<name> -n <ns> -p '{{"spec":{{"template":{{"spec":{{"containers":[{{"name":"<container>","readinessProbe":null}}]}}}}}}}}'
 
-  Pending (describe shows "Insufficient cpu" or "Insufficient memory"):
+  Pending (describe shows "Insufficient cpu"):
     kubectl set resources deployment/<name> -n <ns> --requests=cpu=50m,memory=64Mi --limits=memory=256Mi
 
   Pending (describe shows "node had taints that the pod didn't tolerate"):
@@ -64,12 +67,13 @@ DIAGNOSIS GUIDE — match the symptoms to the fix:
   Stuck rollout (old pods Running + new pod ImagePullBackOff, rollout not progressing):
     kubectl rollout undo deployment/<name> -n <ns>
 
-  Bad DATABASE_URL (payment-worker CrashLoopBackOff, logs show connection error):
+  Bad DATABASE_URL (payment-worker CrashLoopBackOff, logs show "cannot connect to database"):
     kubectl set env deployment/payment-worker -n {payments_ns} DATABASE_URL=postgres://payments_user:payments_pass@payment-db.{payments_ns}.svc.cluster.local:5432/payments
 
-  ResourceQuota blocking pods (events show "forbidden: exceeded quota"):
+  Pods missing and not recreated (events show "forbidden: exceeded quota"):
     kubectl get resourcequota -n <ns>
     kubectl delete resourcequota <name> -n <ns>
+    kubectl rollout restart deployment/<name> -n <ns>   (Kubernetes retries slowly on its own)
 
 AFTER each fix: kubectl get pods -A (check ALL namespaces for remaining faults)
 

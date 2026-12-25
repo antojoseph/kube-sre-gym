@@ -22,6 +22,7 @@ judge-venv/
 
 # OpenEnv outputs
 outputs/
+results/
 *.jsonl
 
 # W&B
