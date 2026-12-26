@@ -5,7 +5,8 @@
 
 --split train|test and --seeds N choose the incidents: N different ones of each kind.
 
-Each VM sandbox runs one k3s cluster, which needs a real Linux kernel, and one incident at a time. The model runs
+Each incident gets a VM sandbox of its own, because k3s needs a real Linux kernel and a clock that can be changed: the
+cluster is built days in the past, so that its own start does not look like part of the fault. The model runs
 in a GPU sandbox reached with a Modal connect token, so nothing is open to the public. Everything stops when the run ends.
 It needs a Modal secret called "anthropic-secret" that holds ANTHROPIC_API_KEY.
 """
@@ -13,6 +14,8 @@ It needs a Modal secret called "anthropic-secret" that holds ANTHROPIC_API_KEY.
 from __future__ import annotations
 
 import json
+import random
+import sys
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -28,7 +31,7 @@ GPU, AGENT_PORT = "L40S", 8001
 GPU_PRICE, CORE_PRICE, GIB_PRICE = 1.99, 0.142, 0.024
 # USD per million input and output tokens
 JUDGE_PRICES = {"claude-opus-5-6": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-haiku-5-5": (0.10, 0.50)}
-VM_MINUTES, GPU_MINUTES = 360, 375  # hard stops, so a hang cannot keep billing
+VM_MINUTES, GPU_MINUTES = 90, 375  # hard stops, so a hang cannot keep billing
 
 app = modal.App("kube-sre-eval")
 weights = modal.Volume.from_name("kube-sre-eval-weights", create_if_missing=True)
@@ -37,7 +40,7 @@ vm_image = (
     modal.Image.debian_slim(python_version="3.12")
     # Not into /tmp: that would reset its permissions, and apt then cannot refresh its package lists
     .add_local_file(REPO / "modal_eval/install.sh", "/opt/install.sh", copy=True)
-    .run_commands("bash /opt/install.sh")
+    .run_commands("bash /opt/install.sh && rm /opt/install.sh")
     .workdir("/gym")
     .add_local_dir(
         REPO, "/gym",
@@ -49,8 +52,8 @@ vm_image = (
 gpu_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("curl")
-    # The version train.py uses, with its dependencies as they were when it came out
-    .uv_pip_install("vllm==0.11.2", extra_options="--exclude-newer 2025-11-27")
+    # With its dependencies as they were when it came out. train.py still uses 0.11.2, which cannot run Qwen3.5
+    .uv_pip_install("vllm==0.35.0", extra_options="--exclude-newer 2026-12-09")
     .env({"HF_HOME": "/weights", "HF_XET_HIGH_PERFORMANCE": "1"})
 )
 
@@ -65,8 +68,11 @@ def download(model: str) -> None:
 
 def start_model(model: str) -> modal.Sandbox:
     return modal.Sandbox.create(
-        "vllm", "serve", model, "--port", str(AGENT_PORT), "--max-model-len", "40960",
-        "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--reasoning-parser", "qwen3",
+        "vllm", "serve", model, "--port", str(AGENT_PORT), "--max-model-len", "262144", "--language-model-only",
+        "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder", "--reasoning-parser", "qwen3",
+        # Qwen's advice for general tasks. The model comes without defaults, and with Qwen's settings for precise
+        # coding, which have no presence penalty, one attempt in four never stopped repeating itself
+        "--override-generation-config", '{"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}',
         app=app, image=gpu_image, gpu=GPU, volumes={"/weights": weights}, timeout=GPU_MINUTES * 60,
         readiness_probe=modal.Probe.with_exec("curl", "-sf", f"localhost:{AGENT_PORT}/health", interval_ms=2000),
     )
@@ -82,23 +88,24 @@ def connection(sandbox: modal.Sandbox, port: int) -> tuple[str, str]:
     return f"{credentials.url.rstrip('/')}/v1", credentials.token
 
 
-def run_vm(arguments: list[str], shard: str, secrets: list[modal.Secret], save) -> None:
-    """Run one cluster and pass each finished episode to save() as it arrives."""
+def run_vm(incident: str, agent: str, secrets: list[modal.Secret], save) -> None:
+    """Run one incident on a cluster of its own and pass the result to save()."""
+    age = {"CLUSTER_AGE_DAYS": str(random.Random(incident).randint(3, 40))}
     sandbox = modal.Sandbox.create(
-        "bash", "modal_eval/k3s.sh", "python", "modal_eval/episodes.py", *arguments, "--shard", shard,
+        "bash", "modal_eval/k3s.sh", "python", "modal_eval/episodes.py", "--agent", agent, incident,
         app=app, image=vm_image, runtime="vm", cpu=(1, 4), memory=(2048, 8192), timeout=VM_MINUTES * 60,
-        secrets=secrets,
+        secrets=[*secrets, modal.Secret.from_dict(age)],
     )
     finished = False
     try:
         for line in sandbox.stdout:
             if line.startswith("RESULT "):
+                finished = True
                 save(json.loads(line[len("RESULT "):]))
             else:
-                finished = finished or line.startswith("FINISHED")
-                print(f"[vm {shard}] {line.rstrip()}")
+                print(f"[{incident}] {line.rstrip()}")
         if not finished:
-            print(f"[vm {shard}] stopped early: {sandbox.stderr.read()[-3000:]}")
+            print(f"[{incident}] stopped early: {sandbox.stderr.read()[-3000:]}")
     finally:
         sandbox.terminate()
 
@@ -140,7 +147,7 @@ def summarise(results: list[dict]) -> str:
 @app.local_entrypoint()
 def main(
     stage: str = "check",
-    agent_model: str = "Qwen/Qwen3-8B",
+    agent_model: str = "Qwen/Qwen3.5-9B",
     judge_model: str = "claude-opus-5-6",
     vms: int = 12,
     only: str = "",
@@ -151,6 +158,9 @@ def main(
         raise SystemExit("--stage must be check or run, --split train or test")
     if judge_model not in JUDGE_PRICES:
         raise SystemExit(f"--judge-model must be one of {', '.join(JUDGE_PRICES)}")
+    sys.path.insert(0, str(REPO))
+    from incidents.run import names
+
     folder = REPO / "results"
     folder.mkdir(exist_ok=True)
     path = folder / f"{stage}-{split}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
@@ -167,11 +177,8 @@ def main(
     claude = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
     claude.hydrate()  # fail now if it is missing, before anything is billed
     environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model}
-    arguments, server = ["--split", split, "--seeds", str(seeds)], None
-    if only:
-        arguments += ["--only", only]
+    incidents, server = only.split(",") if only else names(split, seeds), None
     if stage == "run":
-        arguments += ["--agent", "pi"]
         download.remote(agent_model)  # on a cheap CPU machine, before the GPU starts billing
     started = time.time()
     try:
@@ -188,7 +195,7 @@ def main(
             environment |= {"AGENT_MODEL": agent_model, "AGENT_BASE_URL": agent_url, "AGENT_API_KEY": agent_token}
         secrets = [modal.Secret.from_dict(environment), claude]
         with ThreadPoolExecutor(vms) as pool:
-            futures = [pool.submit(run_vm, arguments, f"{i}/{vms}", secrets, save) for i in range(vms)]
+            futures = [pool.submit(run_vm, i, "pi" if stage == "run" else "known-fix", secrets, save) for i in incidents]
         for future in futures:
             if error := future.exception():
                 print(f"A cluster failed: {error!r}")

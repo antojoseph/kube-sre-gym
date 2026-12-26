@@ -9,14 +9,14 @@ from modal_eval import episodes
 
 def attempt(monkeypatch, name="test:service_selector:0", problems=(), steps=(), **answer):
     """Run one incident with a cluster that reports these problems and a Claude that gives this answer."""
-    cluster = SimpleNamespace(start=lambda: None, break_it=lambda: None, remove=lambda: None, result=lambda: list(problems))
+    cluster = SimpleNamespace(start=lambda: None, break_it=lambda: None, result=lambda: list(problems))
     monkeypatch.setattr(episodes, "Cluster", lambda _: cluster)
-    monkeypatch.setattr(episodes, "tidy_home", lambda _: None)
+    monkeypatch.setattr(episodes, "ALERT_SECONDS", 0)
     prompts = []
     answer = {"reason": "", "cause_removed": True, "broke_something": False, "says": "fixed"} | answer
     llm = SimpleNamespace(tokens={}, chat_json=lambda _system, prompt: prompts.append(prompt) or answer)
     agent = lambda task, _fix: {"steps": list(steps), "ended": "done", "final_message": "my last words", "task": task}
-    return episodes.run_incident(llm, "", agent, name), prompts
+    return episodes.run_incident(llm, agent, name), prompts
 
 
 def test_task_says_that_only_commands_count(monkeypatch):

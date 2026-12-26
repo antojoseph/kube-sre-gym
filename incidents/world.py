@@ -99,6 +99,14 @@ def migration(world: World, version: str, sql: str) -> dict:
                     {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {"name": f"{ns}-db-credentials", "key": "password"}}}]}]}}})
 
 
+def change_password(world: World, password: str) -> str:
+    """kubectl arguments: change the password inside the database, which reads its Secret only when it has no data yet."""
+    ns = world.namespaces[0]
+    # Actions are split at spaces, and to Postgres a comment is as good as a space
+    change = f"ALTER/**/USER/**/{ns}_app/**/PASSWORD/**/'{password}'"
+    return f"exec -n {ns} {world.app('db').name}-0 -- psql -U {ns}_app -qc {change}"
+
+
 def repeated_migration(world: World, version: str, table: str, column: str) -> list[dict]:
     """A migration that fails because its table is missing, and the corrected one after it."""
     alter = f"ALTER TABLE {table} ADD COLUMN {column} text"
@@ -118,7 +126,8 @@ def _workload(app: App, replicas: int, spec: dict, rng: random.Random) -> dict:
                      "spec": {"terminationGracePeriodSeconds": 2, **spec}},
     })
     if app.kind == "StatefulSet":
-        body["spec"]["serviceName"] = app.name
+        body["spec"] |= {"serviceName": app.name, "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {
+            "accessModes": ["ReadWriteOnce"], "storageClassName": "local-path", "resources": {"requests": {"storage": "1Gi"}}}}]}
     return body
 
 
@@ -176,7 +185,8 @@ def _system(rng: random.Random, domain: str, world: World, full: bool, storage: 
         {"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": secret, "key": "password"}}},
     ]
     wait = {"name": "wait-for-db", "image": BUSYBOX,
-            "command": ["sh", "-c", f"until nc -z -w 2 {apps['db'].name} 5432; do echo waiting for {apps['db'].name}:5432; sleep 2; done"]}
+            "command": ["sh", "-c", f"until nc -z -w 2 {apps['db'].name} 5432; do echo waiting for {apps['db'].name}:5432; sleep 2; done"],
+            "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"memory": "32Mi"}}}
     account, role_name = apps["worker"].name, f"{apps['worker'].name}-settings"
     world.objects += [
         _object("Secret", secret, ns, stringData={"password": password}),
@@ -191,6 +201,7 @@ def _system(rng: random.Random, domain: str, world: World, full: bool, storage: 
         _object("Service", apps["cache"].name, ns, spec={"selector": {"app": apps["cache"].name}, "ports": [{"port": 6379}]}),
         _workload(apps["db"], 1, {"containers": [{
             "name": "postgres", "image": POSTGRES, "ports": [{"containerPort": 5432}],
+            "volumeMounts": [{"name": "data", "mountPath": "/var/lib/postgresql/data"}],
             "env": [{"name": "POSTGRES_USER", "value": user}, {"name": "POSTGRES_HOST_AUTH_METHOD", "value": "password"},
                     {"name": "POSTGRES_PASSWORD", "valueFrom": {"secretKeyRef": {"name": secret, "key": "password"}}}],
             "resources": {"requests": {"cpu": "20m", "memory": "64Mi"}, "limits": {"memory": "256Mi"}},

@@ -3,7 +3,7 @@
 import json
 
 from ..fault import Fault, kind, releases
-from ..world import BUSYBOX, POSTGRES, PYTHON, container
+from ..world import POSTGRES, PYTHON, container
 
 
 @kind("init_container")
@@ -15,7 +15,7 @@ def init_container(world, rng):
 
     def waiting(step, host, port):
         script = f"until nc -z -w 2 {host} {port}; do echo waiting for {host}:{port}; sleep 2; done"
-        return {"name": step, "image": BUSYBOX, "command": ["sh", "-c", script]}
+        return {**wait, "name": step, "command": ["sh", "-c", script]}
 
     host = rng.choice([f"{db}-rw", f"{db}-primary", f"{ns}-pgbouncer", f"{ns}-pg", f"{db}-ha"])
     port = rng.choice([5433, 6432, 15432, 5431])

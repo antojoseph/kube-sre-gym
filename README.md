@@ -203,11 +203,11 @@ With the vLLM lock removed in server mode, multiple threads share VLLMClient's r
 
 ## Evaluating a Model on Modal
 
-`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM sandbox. pi gets a shell with the real `kubectl` and only the alert to go on. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
+`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM sandbox. The healthy apps are built with the clock set back 3 to 40 days, and the alert arrives two minutes after the fault, so the cluster looks like one in use rather than one that was just made. pi gets a shell with the real `kubectl` and only the alert to go on. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
 
 ```bash
 modal run modal_eval/app.py --stage check --seeds 10   # CPU only: applies the known fix to ten incidents of each kind
-modal run modal_eval/app.py --stage run --seeds 10     # pi with Qwen3-8B on the same incidents
+modal run modal_eval/app.py --stage run --seeds 10     # pi with Qwen3.5-9B on the same incidents
 ```
 
 An attempt is solved when both of these hold:

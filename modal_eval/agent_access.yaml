@@ -15,7 +15,8 @@ kind: ClusterRole
 metadata: {name: sre-write}
 rules:
 - apiGroups: [""]
-  resources: [pods, pods/log, pods/exec, pods/eviction, pods/portforward, services, configmaps, secrets, events,
+  resources: [pods, pods/log, pods/exec, pods/attach, pods/ephemeralcontainers, pods/eviction,
+              pods/portforward, services, configmaps, secrets, events,
               resourcequotas, limitranges, persistentvolumeclaims, serviceaccounts]
   verbs: ["*"]
 - {apiGroups: [apps, batch, autoscaling, policy, networking.k8s.io], resources: ["*"], verbs: ["*"]}

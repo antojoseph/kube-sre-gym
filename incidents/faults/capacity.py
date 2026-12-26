@@ -62,8 +62,7 @@ def resource_quota(world, rng):
     ns = world.namespaces[0]
     name = rng.choice(["compute-resources", "team-quota", "default-quota", f"{ns}-quota", "namespace-limits"])
     resource = rng.choice(["pods", "pods", "requests.cpu", "requests.memory", "limits.memory"])
-    # The init container of api and worker has no requests, so a quota on those would refuse their pods whatever its size
-    app = world.app(rng.choice(ROLES if resource == "pods" else ["edge", "db", "cache"]))
+    app = world.app(rng.choice(ROLES))
     workloads = [world.workload(a) for a in world.apps if a.namespace == ns]
     others = sum(w["spec"]["replicas"] * _amount(w, resource) for w in workloads if w["metadata"]["name"] != app.name)
     one_pod = _amount(world.workload(app), resource)
@@ -105,11 +104,10 @@ def node_taint(world, rng):
     how = rng.choice(["taint", "cordon", "both"])
     taint = [f"taint nodes --all {key}={value}:NoSchedule"] if how != "cordon" else []
     cordon = ["cordon -l kubernetes.io/os=linux"] if how != "taint" else []
-    ended = f"{rng.randint(1, 6):02}:{rng.choice(['00', '15', '30', '45'])}"
     state = {"taint": f"the taint {key}={value}", "cordon": "the cordon", "both": f"the cordon and the taint {key}={value}"}[how]
     return Fault(
         alert=outage_alert(world, rng, apps, rng.choice([
-            f". Node maintenance was completed at {ended}", f" (planned node maintenance ended at {ended})"])),
+            ". Node maintenance has just been completed", " (planned node maintenance just ended)"])),
         root_cause=f"The maintenance is over, but nobody removed {state} from the node, so evicted pods cannot be scheduled again",
         fix=f"Remove {state} from the node. Tolerating it is not a repair",
         actions=taint + cordon + [f"delete pod -n {ns} -l app={a.name}" for a in apps],

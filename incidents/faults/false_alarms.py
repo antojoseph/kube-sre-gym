@@ -40,7 +40,7 @@ def cache_outage_is_over(world, rng):
         [f"scale deployment/{cache.name} -n {ns} --replicas=0", f"wait pod -n {ns} -l app={cache.name} --for=delete --timeout=60s",
          *[ask(edge)] * rng.randint(3, 6),
          f"scale deployment/{cache.name} -n {ns} --replicas=1", f"rollout status deployment/{cache.name} -n {ns} --timeout=60s"],
-        rf"{edge.name}: ERROR upstream \S+ \S+ answered 502")
+        rf"{edge.name}: ERROR upstream \S+ HTTP Error 502")
 
 
 def stall_is_over(world, rng):

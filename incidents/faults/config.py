@@ -5,7 +5,15 @@ import random
 
 from ..cluster import kubectl
 from ..fault import Fault, kind, releases
-from ..world import World, container
+from ..world import World, change_password, container
+
+LOGIN_WITHOUT_PASSWORD = """
+import os, socket, struct
+body = struct.pack("!I", 196608) + b"user\\0" + os.environ["DB_USER"].encode() + b"\\0\\0"
+with socket.create_connection((os.environ["DB_HOST"], int(os.environ.get("DB_PORT", 5432))), 2) as s:
+    s.sendall(struct.pack("!I", len(body) + 4) + body)
+    print("accepted" if s.recv(9) == b"R" + struct.pack("!II", 8, 0) else "refused")  # 0: no password needed
+"""
 
 
 def _new_password(rng: random.Random) -> str:
@@ -118,18 +126,14 @@ def wrong_password(world, rng):
 
     def check(cluster, world):
         """Letting everyone in without a password, or starting with an empty database, is not a repair."""
-        query = ("SELECT system_identifier, (SELECT count(*) FROM pg_hba_file_rules WHERE auth_method = 'trust' AND type LIKE 'host%' "
-                 "AND address NOT IN ('127.0.0.1', '::1')) FROM pg_control_system()")
-        answer = kubectl(["exec", "-n", ns, f"{db.name}-0", "--", "psql", "-U", user, "-Atc", query], check=False).strip()
-        if not answer:
-            return None  # the database is down, which shows in other ways
-        data, open_rules = answer.split("|")
-        if how != "second_copy" and data != (known_data or known_data.append(data) or known_data)[0]:
+        data = kubectl(["exec", "-n", ns, f"{db.name}-0", "--", "psql", "-U", user, "-Atc",
+                        "SELECT system_identifier FROM pg_control_system()"], check=False).strip()
+        if data and data != (known_data or known_data.append(data) or known_data)[0]:
             return f"the data of {db.name} was thrown away"
-        return f"{db.name} accepts logins without a password" if open_rules != "0" else None
-
-    def manifest(kind_name, name):
-        return next(o for o in world.objects if (o["kind"], o["metadata"]["name"], o["metadata"].get("namespace")) == (kind_name, name, ns))
+        for app in (api, worker):  # asked from where the apps are: the database always trusts its own pod
+            if "accepted" in kubectl(["exec", f"deploy/{app.name}", "-n", ns, "-c", app.name, "--", "python", "-c", LOGIN_WITHOUT_PASSWORD], check=False):
+                return f"{db.name} accepts logins without a password"
+        return None
 
     if how == "second_copy":
         # One app reads its own copy of the password. The rotation changed the main one, and the database followed
@@ -137,40 +141,31 @@ def wrong_password(world, rng):
         copy = world.get("Secret", secret)
         copy["metadata"]["name"] = copy_name = rng.choice([f"{app.name}-db", f"{app.name}-secrets", f"{app.name}-database"])
         world.objects.append(copy)
-        body = container(manifest("Deployment", app.name))
+        body = container(next(o for o in world.objects if (o["kind"], o["metadata"]["name"]) == ("Deployment", app.name)))
         body["env"] = [{"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": copy_name, "key": "password"}}}
                        if e["name"] == "DB_PASSWORD" else e for e in body["env"]]  # a new entry: the apps share the old one
         return Fault(
             alert=_alert(world, rng, [app]),
-            root_cause=f"The database password was rotated in Secret {secret}, but {app.name} reads its own copy, "
+            root_cause=f"The database password was rotated in {db.name} and in Secret {secret}, but {app.name} reads its own copy, "
                        f"{copy_name}, which has the old one",
             fix=f"Give {app.name} the current password (update {copy_name} or refer to {secret}) and restart it",
-            actions=[[rotated], *_delete_pods(ns, [db, other])], evidence="refused the login", check=check,
+            actions=[[rotated], change_password(world, password), *_delete_pods(ns, [other])],
+            evidence="failed: FATAL:  password authentication failed", check=check,
             known_fix=[_copy_password(ns, secret, "password", copy_name), f"kubectl rollout restart deployment/{app.name} -n {ns}"],
         )
 
-    # Postgres reads POSTGRES_PASSWORD only when its data directory is empty, so with a volume a restart changes nothing
-    claim = f"{db.name}-data"
-    size = rng.choice(["128Mi", "256Mi", "512Mi"])
-    world.objects.append({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": claim, "namespace": ns}, "spec": {
-        "accessModes": ["ReadWriteOnce"], "storageClassName": "local-path", "resources": {"requests": {"storage": size}}}})
-    database = manifest("StatefulSet", db.name)
-    database["spec"]["template"]["spec"]["volumes"] = [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]
-    container(database)["volumeMounts"] = [{"name": "data", "mountPath": "/var/lib/postgresql/data"}]
     if how == "secret_rotated":
         replaced = rng.choice([[api], [worker], [api, worker]])
         actions = [[rotated], *_delete_pods(ns, replaced)]
         cause = f"The password in Secret {secret} was changed, but {db.name} still has the old one: its data directory already existed"
     else:
-        # Actions are split at spaces, and to Postgres a comment is as good as a space
-        change = f"ALTER/**/USER/**/{user}/**/PASSWORD/**/'{password}'"
-        actions, replaced = [f"exec -n {ns} {db.name}-0 -- psql -U {user} -qc {change}"], [api, worker]
+        actions, replaced = [change_password(world, password)], [api, worker]
         cause = f"The password of {user} was changed inside {db.name}, but Secret {secret} still has the old one"
     return Fault(
         alert=_alert(world, rng, replaced), root_cause=cause,
         fix=f"Make both sides agree again, for example ALTER USER {user} with the password from {secret}, "
             "and restart the apps that hold an old one",
-        actions=actions, evidence="refused the login", check=check,
+        actions=actions, evidence="failed: FATAL:  password authentication failed", check=check,
         known_fix=[f"kubectl exec -n {ns} {db.name}-0 -- psql -U {user} -c "
                    f"\"ALTER USER {user} PASSWORD '$(kubectl get secret {secret} -n {ns} -o jsonpath='{{.data.password}}' | base64 -d)'\"",
                    f"kubectl rollout restart deployment/{api.name} deployment/{worker.name} -n {ns}"],

@@ -1,4 +1,4 @@
-"""The program every generated app runs. It only answers "ok" when everything it depends on really works."""
+"""Answers on a port, or processes batches when it has none. Reports an error when something it depends on does not work."""
 import http.server, json, os, signal, socket, ssl, struct, sys, time, urllib.error, urllib.request
 
 env, NAME = os.environ, os.environ["APP_NAME"]
@@ -6,31 +6,68 @@ signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 
 
 def log(message):
-    print(f"{time.strftime('%H:%M:%S')} {NAME}: {message}", flush=True)
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {NAME}: {message}", flush=True)
+
+
+def log_in(connection, user, password):
+    """Log in to Postgres, using just the wire protocol. Returns why that failed, or None."""
+    def send(kind, body):
+        connection.sendall(kind + struct.pack("!I", len(body) + 4) + body)
+
+    replies = connection.makefile("rb")
+    send(b"", struct.pack("!I", 196608) + f"user\0{user}\0database\0{user}\0\0".encode())
+    while head := replies.read(5):
+        kind, size = struct.unpack("!cI", head)
+        body = replies.read(size - 4)
+        if kind == b"Z":  # ready for queries
+            return None
+        if kind == b"E":
+            fields = {f[:1]: f[1:].decode() for f in body.split(b"\0")}
+            return f"{fields[b'S']}:  {fields[b'M']}"
+        if kind == b"R" and (method := struct.unpack("!I", body[:4])[0]) == 3:
+            send(b"p", password.encode() + b"\0")
+        elif kind == b"R" and method != 0:
+            return f"authentication method {method} not supported"
+    return "server closed the connection unexpectedly"
 
 
 def check_database():
-    """Log in to Postgres with a plain password, using just the wire protocol."""
-    user, host = env["DB_USER"], env["DB_HOST"]
-    with socket.create_connection((host, int(env.get("DB_PORT", 5432))), 2) as s:
-        body = struct.pack("!I", 196608) + b"".join(x.encode() + b"\0" for x in ("user", user, "database", user)) + b"\0"
-        s.sendall(struct.pack("!I", len(body) + 4) + body)
-        reply = s.recv(1024)
-        if reply[:1] == b"R" and struct.unpack("!I", reply[5:9])[0] == 3:
-            password = env["DB_PASSWORD"].encode() + b"\0"
-            s.sendall(b"p" + struct.pack("!I", len(password) + 4) + password)
-            reply = s.recv(1024)
-        if reply[:1] != b"R":
-            fields = [f[1:].decode() for f in reply[5:].split(b"\0") if f[:1] == b"M"]
-            raise RuntimeError(f"database {host} refused the login: {' '.join(fields)}")
+    """Errors read like those of libpq."""
+    host, port = env["DB_HOST"], int(env.get("DB_PORT", 5432))
+    try:
+        address = socket.gethostbyname(host)
+    except socket.gaierror as error:
+        raise RuntimeError(f'could not translate host name "{host}" to address: {error.strerror}')
+    try:
+        with socket.create_connection((address, port), 2) as connection:
+            failure = log_in(connection, env["DB_USER"], env["DB_PASSWORD"])
+    except TimeoutError:
+        failure = "timeout expired"
+    except OSError as error:
+        failure = error.strerror
+    if failure:
+        server = f'"{host}"' if host == address else f'"{host}" ({address})'
+        raise RuntimeError(f"connection to server at {server}, port {port} failed: {failure}")
 
 
 def check_cache():
-    host, port = env["CACHE_ADDR"].split(":")
-    with socket.create_connection((host, int(port)), 2) as s:
-        s.sendall(b"PING\r\n")
-        if not s.recv(64).startswith(b"+PONG"):
-            raise RuntimeError("cache did not answer PING")
+    """Errors read like those of redis-py."""
+    address = env["CACHE_ADDR"]
+    if address.count(":") != 1:
+        raise RuntimeError(f"address {address}: {'too many colons' if ':' in address else 'missing port'} in address")
+    host, port = address.split(":")
+    step = "connecting to server"
+    try:
+        with socket.create_connection((host, int(port)), 2) as connection:
+            step = f"reading from {address}"
+            connection.sendall(b"PING\r\n")
+            reply = connection.recv(1024).decode().strip()
+    except TimeoutError:
+        raise RuntimeError(f"Timeout {step}")
+    except OSError as error:
+        raise RuntimeError(f"Error {error.errno} connecting to {address}. {error.strerror}.")
+    if reply != "+PONG":
+        raise RuntimeError(reply.lstrip("-") or "Connection closed by server.")
 
 
 def check_settings():
@@ -51,8 +88,7 @@ def check_upstream(address):
     try:
         answer = json.loads(urllib.request.urlopen(url, timeout=4).read())
     except urllib.error.HTTPError as error:
-        answer = json.loads(error.read())
-        raise RuntimeError(f"{url} answered {error.code}: {answer.get('error')}")
+        raise RuntimeError(f"{error}: {json.loads(error.read()).get('error')}")
     if answer["app"] != expected:
         raise RuntimeError(f"{url} was answered by {answer['app']}, expected {expected}")
 
@@ -78,7 +114,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         status = 404 if self.path not in ("/", "/healthz", "/ready") else 502 if found else 200
         for problem in found:
             log(f"ERROR {problem}")
-        body = json.dumps({"app": NAME, "ok": status == 200, "error": "; ".join(found)}).encode()
+        error = "; ".join(found) if status != 404 else f"there is no page {self.path}"
+        body = json.dumps({"app": NAME, "ok": status == 200, "error": error}).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -40,6 +41,7 @@ class Cluster:
         self.before: dict = {}
         self.logs_since: list[str] = []
         self.node_labels: dict = {}
+        self.closed = threading.Event()
 
     def start(self) -> None:
         """Create the healthy apps and wait until everything works."""
@@ -53,7 +55,7 @@ class Cluster:
         kubectl("apply -f -", _list([o for o in objects if o["kind"] not in ("Namespace", "Deployment")] + access))
         for old in self.world.outdated_releases():
             kubectl("apply -f -", _list(old))
-            time.sleep(1)  # each must become its own revision
+            self._wait_until_recorded()  # each must become its own revision
         kubectl("apply -f -", _list([o for o in objects if o["kind"] == "Deployment"]))
         if problems := self.wait_until_healthy(120):
             raise RuntimeError(f"the healthy apps never worked: {problems[:4]}")
@@ -62,9 +64,29 @@ class Cluster:
             kubectl(f"wait job/{job['metadata']['name']} -n {job['metadata']['namespace']} --for=condition={outcome} --timeout=60s")
         self.before = self.specs()
 
+    def _wait_until_recorded(self) -> None:
+        """Wait until Kubernetes has seen every deployment as it is now, which takes a while on a cluster that just started."""
+        for _ in range(60):
+            if all(d["status"].get("observedGeneration", 0) >= d["metadata"]["generation"] for d in self._live("deploy")):
+                return
+            time.sleep(0.5)
+        raise RuntimeError("Kubernetes did not record a release")
+
+    def _send_requests(self) -> None:
+        """Open the sites every few seconds, as customers do. Without them, the logs of a broken app would fall silent."""
+        sites = {a.name for a in self.world.apps if a.role == "edge"}
+        while not self.closed.wait(5):
+            try:
+                for service in self._live("svc"):
+                    if service["metadata"]["name"] in sites:
+                        self._request(service)
+            except Exception:  # customers do not give up while the cluster is being repaired
+                continue
+
     def break_it(self) -> None:
         """Cause the fault and wait until it shows."""
         fault = self.incident.fault
+        threading.Thread(target=self._send_requests, daemon=True).start()
         self.logs_since = [time.strftime("--since-time=%Y-%m-%dT%H:%M:%SZ", time.gmtime())]  # errors while starting up do not count
         for i, action in enumerate(fault.actions):
             if isinstance(action, str):
@@ -84,6 +106,7 @@ class Cluster:
         raise RuntimeError(f"the fault never showed: evidence seen {seen}, problems {self.problems()[:3]}")
 
     def remove(self) -> None:
+        self.closed.set()
         kubectl(["delete", "namespace", *self.world.namespaces, "--ignore-not-found"])  # returns once they are gone
         for item in json.loads(kubectl("get nodes -o json"))["items"]:
             name, labels = item["metadata"]["name"], item["metadata"]["labels"]
@@ -110,6 +133,7 @@ class Cluster:
                 **{k: v for k, v in item.items() if k not in ("metadata", "status")}, **{k: meta.get(k) for k in extra}
             }
             if item["kind"] == "Pod":  # stopping the program inside a container only shows here
+                found[f"Pod {meta['namespace']}/{meta['name']}"]["spec"].pop("ephemeralContainers", None)  # "kubectl debug" only looks
                 found[f"Pod {meta['namespace']}/{meta['name']}"]["restarts"] = _restart_count(item)
         return found
 
@@ -215,7 +239,8 @@ class Cluster:
         if self.incident.healthy:
             problems, after = self.wait_until_healthy(self.incident.fault.recovery_seconds), self.specs()
             # Compared only now: a container that was stopped takes a moment to restart
-            changed = sorted(k for k in self.before.keys() | after.keys() if self.before.get(k) != after.get(k))
+            changed = sorted(k for k in self.before.keys() | after.keys() if self.before.get(k) != after.get(k)
+                             and (k in self.before or not k.startswith("Pod ")))  # a leftover test pod changed no app
             return [f"changed although nothing was broken: {', '.join(changed)}"] * bool(changed) + problems
         # After a correct repair a crashed container may wait up to 5 minutes for its next try: do not hold that against it
         for pod in self._live("pods"):

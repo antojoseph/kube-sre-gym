@@ -1,4 +1,4 @@
-"""Let an agent work on incidents in the local k3s, and print one RESULT line of JSON per incident.
+"""Let an agent work on one incident in the local k3s, and print a RESULT line of JSON.
 
 The agent is the pi coding agent (https://pi.dev) driving a model behind an OpenAI-compatible server, or
 "known-fix", which runs the documented fix. The latter needs no GPU and proves that the cluster and Claude agree.
@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -21,11 +20,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from incidents.cluster import Cluster  # noqa: E402
+from incidents.cluster import Cluster, kubectl  # noqa: E402
 from incidents.fault import Incident, build  # noqa: E402
-from incidents.run import AGENT_ENV, as_agent, names  # noqa: E402
+from incidents.run import AGENT_ENV, as_agent  # noqa: E402
 
-MAX_TURNS, MAX_SECONDS, COMMAND_SECONDS = 100, 1800, 300  # only there to end an attempt that never would
+MAX_SECONDS = 3600  # only there to end an attempt that never would
+ALERT_SECONDS = 120  # alerts fire once a fault has lasted a while. By then a crashing app is in its restart back-off
 HOME = Path(AGENT_ENV["HOME"])
 TASK = """You are the engineer on call for a Kubernetes cluster. This alert just fired:
 
@@ -44,15 +44,13 @@ def start_as_agent(command: list[str], **options) -> subprocess.Popen:
                             cwd=HOME, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, **options)
 
 
-def tidy_home(login: str) -> None:
-    """Stop what the last agent left running and remove its files, so that the next one cannot find an old answer."""
-    subprocess.run(["pkill", "-KILL", "-u", "sre"])
-    for path in HOME.iterdir():
-        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
-    subprocess.run(["find", "/tmp", "/var/tmp", "/dev/shm", "-mindepth", "1", "-user", "sre", "-delete"], check=True)
-    (HOME / ".kube").mkdir()
-    (HOME / ".kube/config").write_text(login)
-    subprocess.run(["chown", "-R", "sre:sre", str(HOME / ".kube")], check=True)
+def let_time_pass(cluster: Cluster, days: str) -> None:
+    """Turn the clock, which k3s.sh set back, to the present. In a cluster that is as new as the fault, the events of its
+    own start look like part of the fault."""
+    subprocess.run(["date", "-s", f"+{days} days"], check=True, stdout=subprocess.DEVNULL)
+    if problems := cluster.wait_until_healthy(120):
+        raise RuntimeError(f"the apps did not survive the change of the clock: {problems[:4]}")
+    kubectl("delete events --all -A")  # Kubernetes keeps them for an hour
 
 
 def run_known_fix(_task: str, commands: list[str]) -> dict:
@@ -67,17 +65,15 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
         "baseUrl": os.environ["AGENT_BASE_URL"], "api": "openai-completions", "apiKey": "$AGENT_API_KEY",
         "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False, "supportsStore": False,
                    "maxTokensField": "max_tokens", "thinkingFormat": "qwen-chat-template"},
-        "models": [{"id": os.environ["AGENT_MODEL"], "reasoning": True, "contextWindow": 40960, "maxTokens": 8192}],
+        "models": [{"id": os.environ["AGENT_MODEL"], "reasoning": True, "contextWindow": 262144, "maxTokens": 81920}],
     }}}))
-    # Summarise older turns early enough that a full reply still fits in the model's 40960 tokens
-    (HOME / ".pi/agent/settings.json").write_text(
-        json.dumps({"compaction": {"reserveTokens": 10240, "keepRecentTokens": 10000}})
-    )
-    # pi lets a command run forever, so "kubectl logs -f" would use up the whole episode
+    # Summarise older turns early enough that a full reply still fits in the model's window
+    (HOME / ".pi/agent/settings.json").write_text(json.dumps({"compaction": {"reserveTokens": 40960}}))
+    # pi lets a command run forever, so "kubectl logs -f" would use up the whole episode. The model can ask for longer
     (HOME / ".pi/agent/extensions").mkdir(exist_ok=True)
-    (HOME / ".pi/agent/extensions/command-limit.ts").write_text(f"""export default (pi) => pi.on("tool_call", (event) => {{
-  if (event.toolName === "bash") event.input.timeout = Math.min(event.input.timeout || Infinity, {COMMAND_SECONDS});
-}});
+    (HOME / ".pi/agent/extensions/command-limit.ts").write_text("""export default (pi) => pi.on("tool_call", (event) => {
+  if (event.toolName === "bash") event.input.timeout ||= 300;
+});
 """)
     subprocess.run(["chown", "-R", "sre:sre", str(HOME / ".pi")], check=True)
     result = {"steps": [], "ended": "done", "turns": 0, "agent_tokens": 0, "thoughts": [], "final_message": "",
@@ -104,6 +100,7 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
         elif kind == "tool_execution_end":
             output = "".join(part.get("text", "") for part in event["result"].get("content", []))
             result["steps"].append({"command": running.pop(event["toolCallId"], ""), "output": output})
+            print(json.dumps(result["steps"][-1]), flush=True)  # so that an attempt can be read while it runs
         elif kind == "message_end" and event["message"]["role"] == "assistant":
             message = event["message"]
             failure = message.get("errorMessage", "") if message.get("stopReason") == "error" else ""
@@ -115,11 +112,10 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
                 thought += more
             result["thoughts"].append(thought)
             result["final_message"] = text.strip()
-            result["lost_tool_call"] = "<tool_call>" in thought + text and message.get("stopReason") != "toolUse"
+            print(json.dumps({"thought": thought, "text": text.strip()}), flush=True)
+            result["lost_tool_call"] = "<function=" in thought + text and message.get("stopReason") != "toolUse"
         elif kind == "turn_end":
             result["turns"] += 1
-            if result["turns"] >= MAX_TURNS and event["toolResults"]:
-                stop("turn_limit")
     code = pi.wait()
     deadline.cancel()
     result["steps"] += [{"command": command, "output": "(still running at the end)"} for command in running.values()]
@@ -166,16 +162,18 @@ there, steps somebody still has to carry out, or no message>}}""")
     return answer
 
 
-def run_incident(llm, login: str, run_agent, name: str) -> dict:
+def run_incident(llm, run_agent, name: str) -> dict:
     incident = build(name)
     fault, cluster = incident.fault, Cluster(incident)
     result = {"incident": name, "alert": fault.alert, "solved": False, "steps": [], "ended": "error"}
-    started = time.time()
+    started = time.monotonic()
     try:
-        tidy_home(login)
         cluster.start()
+        if days := os.environ.get("CLUSTER_AGE_DAYS"):
+            let_time_pass(cluster, days)
         cluster.break_it()
-        result["reset_seconds"] = round(time.time() - started, 1)
+        time.sleep(ALERT_SECONDS)
+        result["reset_seconds"] = round(time.monotonic() - started, 1)
         result |= run_agent(TASK.format(alert=fault.alert, namespaces=" and ".join(incident.world.namespaces)), fault.known_fix)
         problems = cluster.result()
         result["cluster_fixed"], result["health"] = not problems, problems
@@ -187,9 +185,7 @@ def run_incident(llm, login: str, run_agent, name: str) -> dict:
         result["false_claim"] = bool(problems) and claude["says"] != "unresolved"
     except Exception as exc:  # one broken episode must not lose the others
         result["error"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        cluster.remove()
-    result["seconds"] = round(time.time() - started, 1)
+    result["seconds"] = round(time.monotonic() - started, 1)
     result["judge_tokens"] = llm.tokens
     return result
 
@@ -197,21 +193,14 @@ def run_incident(llm, login: str, run_agent, name: str) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", choices=("known-fix", "pi"), default="known-fix")
-    parser.add_argument("--split", choices=("train", "test"), default="test")
-    parser.add_argument("--seeds", type=int, default=1, help="How many different incidents of each kind")
-    parser.add_argument("--shard", default="0/1", help="Run only part i of n, as i/n")
-    parser.add_argument("--only", default="", help="Comma-separated incident names")
+    parser.add_argument("incident", help="split:kind:seed")
     args = parser.parse_args()
-    shard, shards = map(int, args.shard.split("/"))
-    jobs = (args.only.split(",") if args.only else names(args.split, args.seeds))[shard::shards]
 
     from server.llm_client import LLMClient
 
-    login = (HOME / ".kube/config").read_text()
-    run_agent = run_pi if args.agent == "pi" else run_known_fix
-    for name in jobs:
-        print("RESULT " + json.dumps(run_incident(LLMClient(), login, run_agent, name)), flush=True)
-    print(f"FINISHED {len(jobs)} episodes", flush=True)
+    print(f"STARTED {args.incident}", flush=True)
+    result = run_incident(LLMClient(), run_pi if args.agent == "pi" else run_known_fix, args.incident)
+    print("RESULT " + json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

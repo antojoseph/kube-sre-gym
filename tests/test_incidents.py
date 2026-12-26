@@ -80,7 +80,7 @@ def test_nothing_but_a_look_at_the_cluster_tells_false_alarms_apart():
     noted = [any(CHANGE_CAUSE in o["metadata"].get("annotations", {}) for o in i.world.objects) for i in incidents]
     assert any(noted) and not all(noted)
     for alert in (build(name).fault.alert for name in TRAIN + TEST):
-        assert not re.search(r"\d+ minutes|several minutes", alert), "the ages in the cluster would contradict it"
+        assert not re.search(r"\d+ minutes|several minutes|\b\d\d:\d\d\b", alert), "the ages in the cluster would contradict it"
 
 
 def test_old_jobs_could_reach_an_isolated_database():
@@ -92,3 +92,12 @@ def test_old_jobs_could_reach_an_isolated_database():
         callers = next(p["ingress"][0]["from"] for p in policies if p["podSelector"].get("matchLabels") == {"app": world.app("db").name})
         labels = world.jobs[0][0]["spec"]["template"]["metadata"]["labels"]
         assert {"podSelector": {"matchLabels": labels}} in callers
+
+
+def test_a_quota_that_is_large_enough_lets_every_pod_start():
+    """Kubernetes refuses a pod, whatever the quota's size, if one of its containers does not say how much it needs."""
+    world = make_world(random.Random(0), "test")
+    for app in world.apps:
+        pod = world.workload(app)["spec"]["template"]["spec"]
+        for step in pod.get("initContainers", []) + pod["containers"]:
+            assert {"cpu", "memory"} <= step["resources"]["requests"].keys() and "memory" in step["resources"]["limits"], step["name"]

@@ -11,15 +11,31 @@ if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
 fi
 [ -e /dev/kmsg ] || ln -s /dev/console /dev/kmsg
 mount --make-rshared / || true
+mount -o remount,hidepid=2 /proc  # the agent should see a cluster, not the scripts that run this test
 
 echo "kernel $(uname -r), $(nproc) CPUs"
 
+# In a VM, which has a clock of its own, episodes.py sets it right again once the healthy apps run
+if [ -n "${CLUSTER_AGE_DAYS:-}" ]; then date -s "-$CLUSTER_AGE_DAYS days" >/dev/null; SECONDS=0; fi
+
+# A node reports its state every 5 minutes. Until then, it would look dead since the day the clock was set back to
+mkdir -p /var/lib/rancher/k3s/agent/etc/kubelet.conf.d
+cat > /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/50-report.conf <<'CONF'
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+nodeStatusReportFrequency: 10s
+CONF
+
+# The controllers' own logins would expire when the clock is set right, so they share the certificate of their process
 k3s server --disable traefik,servicelb,metrics-server --flannel-backend=host-gw \
+  --kube-controller-manager-arg=use-service-account-credentials=false \
   --write-kubeconfig-mode=600 > /var/log/k3s.log 2>&1 &
 
 fail() { echo "FAILED: $1"; tail -40 /var/log/k3s.log; kubectl get pods -A 2>/dev/null || true; exit 1; }
 wait_for() { for _ in $(seq "$1"); do eval "$3" >/dev/null 2>&1 && return; sleep 1; done; fail "$2"; }
 
+wait_for 60 "the controllers got no rights" "kubectl create clusterrolebinding kube-controller-manager \
+  --clusterrole=cluster-admin --user=system:kube-controller-manager"
 wait_for 120 "k3s node never became ready" "kubectl get nodes | grep -q ' Ready'"
 
 # The agent gets its own restricted login, and cannot see this repo, the admin login or the keys in our environment.
@@ -28,7 +44,7 @@ install -d -m 700 -o sre -g sre /home/sre/.kube
 kubectl config view --raw --minify > /home/sre/.kube/config
 kubectl --kubeconfig /home/sre/.kube/config config unset users.default >/dev/null
 kubectl --kubeconfig /home/sre/.kube/config config set-credentials default \
-  --token="$(kubectl create token sre --duration=24h)" >/dev/null
+  --token="$(kubectl create token sre --duration=8760h)" >/dev/null
 chown -R sre:sre /home/sre/.kube
 chmod 700 .
 echo "cluster ready after ${SECONDS}s"

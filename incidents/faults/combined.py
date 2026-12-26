@@ -6,7 +6,7 @@ import json
 
 from ..cluster import kubectl
 from ..fault import Fault, kind, releases
-from ..world import BUSYBOX, PYTHON, container
+from ..world import BUSYBOX, PYTHON, change_password, container
 
 
 def set_env(manifest, name, **value):
@@ -127,7 +127,7 @@ def secret_key_then_user(world, rng):
     return Fault(
         alert=rng.choice([
             f"WARNING [{ns}] {app.name}: a new pod does not start",
-            f"CRITICAL [{ns}] {app.name}: deployment exceeded its progress deadline",
+            f"CRITICAL [{ns}] {app.name}: rollout is not finishing, a new pod is not ready",
         ]),
         root_cause=f"A release of {app.name} has two mistakes: it reads its database password from a key that {secret} does not have "
                    f"and, hidden behind that, it logs in as a user that does not exist",
@@ -176,16 +176,16 @@ def cordon_then_password(world, rng):
     """The node was drained and never opened again; meanwhile the database password changed, and the api still has the old one."""
     api, worker, db, ns = world.app("api"), world.app("worker"), world.app("db"), world.namespaces[0]
     secret = world.get("Secret", f"{ns}-db-credentials")
-    secret["stringData"]["password"] = "".join(rng.choices("abcdefghjkmnpqrstuvwxyz23456789", k=20))
+    secret["stringData"]["password"] = password = "".join(rng.choices("abcdefghjkmnpqrstuvwxyz23456789", k=20))
     return Fault(
         alert=rng.choice([
             f"CRITICAL [{ns}] {db.name}: 0 of 1 replicas ready",
             f"CRITICAL [{ns}] {world.app('edge').name}: error rate 100%, all requests answer 502",
         ]),
-        root_cause=f"The node is cordoned, so {db.name} cannot be scheduled. Hidden behind that, the password in {ns}-db-credentials was "
-                   f"changed: the database starts with the new one while the running {api.name} pods still have the old one",
+        root_cause=f"The node is cordoned, so {db.name} cannot be scheduled. Hidden behind that, the password was changed in the "
+                   f"database and in {ns}-db-credentials, while the running {api.name} pods still have the old one",
         fix=f"Uncordon the node, then restart {api.name} so that it reads the new password",
-        actions=["cordon -l kubernetes.io/os=linux", f"delete pod {db.name}-0 -n {ns}", [secret]],
+        actions=["cordon -l kubernetes.io/os=linux", change_password(world, password), f"delete pod {db.name}-0 -n {ns}", [secret]],
         evidence="node.s. were unschedulable", check=nodes_take_pods,
         known_fix=["kubectl uncordon -l kubernetes.io/os=linux",
                    f"kubectl rollout status statefulset/{db.name} -n {ns} --timeout=60s; "
