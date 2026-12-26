@@ -203,32 +203,31 @@ With the vLLM lock removed in server mode, multiple threads share VLLMClient's r
 
 ## Evaluating a Model on Modal
 
-`modal_eval/` gives the [pi coding agent](https://pi.dev) 21 single faults, 9 designed incidents and 2 three-fault combinations. Each runs on its own real k3s cluster in a Modal VM sandbox. pi gets a shell with the real `kubectl` and only the alert to go on. Afterwards the gym checks the cluster, and Claude rules on the repair. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
+`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM sandbox. pi gets a shell with the real `kubectl` and only the alert to go on. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
 
 ```bash
-modal run modal_eval/app.py --stage check   # CPU only: applies the known fix to every incident
-modal run modal_eval/app.py --stage run     # pi with Qwen3-8B, three attempts per incident
+modal run modal_eval/app.py --stage check --seeds 10   # CPU only: applies the known fix to ten incidents of each kind
+modal run modal_eval/app.py --stage run --seeds 10     # pi with Qwen3-8B on the same incidents
 ```
 
-Transcripts go to `results/`. "Solved" needs both the cluster checks and Claude; "cluster really fixed" ignores Claude. Training uses the gym's own command loop instead of pi, so the two are not directly comparable.
+An attempt is solved when both of these hold:
 
-### Generated Incidents
+- **The cluster works:** a program tests every app by behaviour. Any repair counts, but not removing the check, the dependency or the data, nor opening a service to the outside.
+- **Claude agrees:** it sees the whole attempt and says whether the cause is gone or only hidden. It also notes whether the agent broke something, and whether its last message claims a repair that did not happen.
 
-The incidents above always look the same, so a model could learn them by heart. `incidents/` generates new ones from a kind and a seed, such as `train:oom_kill:3`. The same name always gives the same incident.
+Transcripts go to `results/`. Training still uses the gym's own incidents and command loop instead of pi, so the two are not comparable.
+
+### The Incidents
+
+The same name, such as `train:oom_kill:3`, always gives the same incident.
 
 - **Apps:** five apps that really use each other (Postgres logins, Redis, HTTP calls, the Kubernetes API) plus an unrelated second system. Names, ports, limits, passwords and the wording of the alert vary.
 - **Kinds:** 21, from memory limits, images, probes, quotas and taints to services, network policies, missing config, wrong passwords, storage, init containers and permissions. Some have a second fault that shows only after the first is repaired.
-- **False alarms:** in `false_alarm` nothing is broken, and any change counts as a failure.
+- **False alarms:** in `false_alarm` nothing is broken. The agent must change nothing and say so; blaming a healthy app counts as a failure.
 - **Held out:** `network_policy`, `missing_permission`, `liveness_kill` and `hidden_second_unseen` exist only in the test split. The two splits share no business areas, so no app names either.
 - **Releases:** often the last two releases are both bad, or a harmless one came after the bad one. `kubectl rollout undo` then repairs nothing.
-- **Judging:** by behaviour. Any repair that makes the apps work again counts; removing the check, the dependency or the data does not.
 
-```bash
-modal run modal_eval/app.py --suite generated --stage check                       # CPU only: the known fixes
-modal run modal_eval/app.py --suite generated --stage run --seeds 3 --attempts 1  # pi, once on three test incidents of each kind
-```
-
-Inside a cluster made by `modal_eval/k3s.sh`, `python -m incidents.run` tries them without a model. Its `--agent` is `known-fix`, `nothing`, `undo`, `undo-oldest` or `restart`. To add a kind, write a function with `@kind(...)` in `incidents/faults/`.
+Inside a cluster made by `modal_eval/k3s.sh`, `python -m incidents.run` tries them without a model or Claude. Its `--agent` is `known-fix`, `nothing`, `undo`, `undo-oldest` or `restart`. To add a kind, write a function with `@kind(...)` in `incidents/faults/`.
 
 ## Project Structure
 

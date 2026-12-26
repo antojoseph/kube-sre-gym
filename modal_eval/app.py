@@ -1,9 +1,9 @@
-"""Measure how often the pi coding agent, driving a given model, fixes the gym's incidents. Runs on Modal.
+"""Measure how often the pi coding agent, driving a given model, repairs the incidents in incidents/. Runs on Modal.
 
   modal run modal_eval/app.py --stage check   # CPU only: apply the known fix to every incident; Claude must agree
-  modal run modal_eval/app.py --stage run     # one GPU serves the model, pi uses it, and Claude judges each repair
+  modal run modal_eval/app.py --stage run     # one GPU serves the model, pi uses it, and Claude judges each attempt
 
-Add "--suite generated" for the randomised incidents in incidents/, with --split train|test and --seeds N of each kind.
+--split train|test and --seeds N choose the incidents: N different ones of each kind.
 
 Each VM sandbox runs one k3s cluster, which needs a real Linux kernel, and one incident at a time. The model runs
 in a GPU sandbox reached with a Modal connect token, so nothing is open to the public. Everything stops when the run ends.
@@ -28,7 +28,7 @@ GPU, AGENT_PORT = "L40S", 8001
 GPU_PRICE, CORE_PRICE, GIB_PRICE = 1.99, 0.142, 0.024
 # USD per million input and output tokens
 JUDGE_PRICES = {"claude-opus-5-6": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-haiku-5-5": (0.10, 0.50)}
-VM_MINUTES, GPU_MINUTES = 90, 105  # hard stops, so a hang cannot keep billing
+VM_MINUTES, GPU_MINUTES = 360, 375  # hard stops, so a hang cannot keep billing
 
 app = modal.App("kube-sre-eval")
 weights = modal.Volume.from_name("kube-sre-eval-weights", create_if_missing=True)
@@ -42,8 +42,7 @@ vm_image = (
     .add_local_dir(
         REPO, "/gym",
         ignore=[".git", ".venv", "**/__pycache__", "outputs", "results", "assets", "docs", "**/*.jsonl", "**/*.csv",
-                ".env*", "secrets.json", "test_connection.py", "uv.lock",
-                "sample_app/base/hackathon"],  # healthy apps with the same names, which no incident touches
+                ".env*", "secrets.json", "test_connection.py", "uv.lock"],
         copy=True,
     )
 )
@@ -106,29 +105,29 @@ def run_vm(arguments: list[str], shard: str, secrets: list[modal.Secret], save) 
 
 def summarise(results: list[dict]) -> str:
     def rate(rows: list[dict], key: str) -> str:
-        hits = sum(bool(r[key]) for r in rows)
+        hits = sum(bool(r.get(key)) for r in rows)
         return f"{hits}/{len(rows)} ({hits / len(rows):.0%})"
 
     broken = [r for r in results if r.get("error")]
     valid = [r for r in results if not r.get("error")]
     lines = [f"{len(results)} episodes, {len(broken)} broken (not counted below)"]
-    lines += [f"  broken: {r['incident']}: {r['error'][:200]}" for r in broken[:10]]
+    lines += [f"  broken: {r['incident']}: {r['error']}" for r in broken]
     if valid:
         lines += ["", f"Solved {rate(valid, 'solved')}, cluster really fixed {rate(valid, 'cluster_fixed')}",
                   "How they ended: " + ", ".join(f"{n} {why}" for why, n in Counter(r["ended"] for r in valid).items()), ""]
-    by_incident = defaultdict(list)
+    by_kind = defaultdict(list)
     for row in valid:
-        name = row["incident"]
-        by_incident[name.rpartition(":")[0] if name.startswith(("train:", "test:")) else name].append(row)  # drop the seed
-    for name, group in sorted(by_incident.items()):
+        by_kind[row["incident"].rpartition(":")[0]].append(row)  # without the seed
+    for name, group in sorted(by_kind.items()):
         steps = sum(len(r["steps"]) for r in group) / len(group)
         lines.append(f"  {name:45} solved {rate(group, 'solved'):14} commands {steps:4.1f}")
     fixed = [r for r in valid if r["cluster_fixed"]]
     refused = [r for r in fixed if not r["solved"]]
-    failures = sum(r["judge"].startswith("Verification error") for r in refused)
-    lines += ["", f"Judge: rejected {len(refused)} of {len(fixed)} repairs the cluster shows as fixed, "
-              f"{failures} of them because the call to Claude failed"]
-    lines += [f"  {r['incident']}: {r['judge'][:200]}" for r in refused[:10]]
+    lines += ["", f"Claude rejected {len(refused)} of {len(fixed)} attempts that left the cluster healthy"]
+    lines += [f"  {r['incident']}: {r['judge']}" for r in refused]
+    for title, key in (("Broke something that worked", "made_worse"), ("Said it was over while it was not", "false_claim")):
+        if hits := [r["incident"] for r in valid if r[key]]:
+            lines += ["", f"{title}: {len(hits)}: {', '.join(hits)}"]
     lost = sum(r.get("lost_tool_call", False) for r in valid)
     if lost:
         lines.append(f"WARNING: {lost} episodes ended on a tool call that the model server returned as plain text")
@@ -143,20 +142,18 @@ def main(
     stage: str = "check",
     agent_model: str = "Qwen/Qwen3-8B",
     judge_model: str = "claude-opus-5-6",
-    attempts: int = 3,
     vms: int = 12,
     only: str = "",
-    suite: str = "classic",
     split: str = "test",
-    seeds: int = 1,
+    seeds: int = 3,
 ):
-    if stage not in ("check", "run") or suite not in ("classic", "generated") or split not in ("train", "test"):
-        raise SystemExit("--stage must be check or run, --suite classic or generated, --split train or test")
+    if stage not in ("check", "run") or split not in ("train", "test"):
+        raise SystemExit("--stage must be check or run, --split train or test")
     if judge_model not in JUDGE_PRICES:
         raise SystemExit(f"--judge-model must be one of {', '.join(JUDGE_PRICES)}")
     folder = REPO / "results"
     folder.mkdir(exist_ok=True)
-    path = folder / f"{stage}-{suite}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    path = folder / f"{stage}-{split}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
 
     results = []
 
@@ -169,15 +166,12 @@ def main(
 
     claude = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
     claude.hydrate()  # fail now if it is missing, before anything is billed
-    environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model,
-                   "SAMPLE_APPS": "yes" if suite == "classic" else "no"}
-    arguments, server = ["--suite", suite, "--split", split, "--seeds", str(seeds)], None
+    environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model}
+    arguments, server = ["--split", split, "--seeds", str(seeds)], None
     if only:
         arguments += ["--only", only]
-    if stage == "check":
-        vms = min(vms, 4)
-    else:
-        arguments += ["--agent", "pi", "--attempts", str(attempts)]
+    if stage == "run":
+        arguments += ["--agent", "pi"]
         download.remote(agent_model)  # on a cheap CPU machine, before the GPU starts billing
     started = time.time()
     try:

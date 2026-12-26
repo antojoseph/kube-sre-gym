@@ -126,7 +126,7 @@ def secret_key_then_user(world, rng):
     actions, undo_works = releases(world, app, rng, [release(k, u) for k, u in zip(keys, users)])
     return Fault(
         alert=rng.choice([
-            f"WARNING [{ns}] {app.name}: a new pod has not started for several minutes",
+            f"WARNING [{ns}] {app.name}: a new pod does not start",
             f"CRITICAL [{ns}] {app.name}: deployment exceeded its progress deadline",
         ]),
         root_cause=f"A release of {app.name} has two mistakes: it reads its database password from a key that {secret} does not have "
@@ -157,7 +157,7 @@ def probe_then_upstream(world, rng):
     wrong_port = next(p["port"] for p in probes if p["port"] != app.port)
     return Fault(
         alert=rng.choice([
-            f"WARNING [{ns}] {app.name}: a pod is running but has not been ready for several minutes",
+            f"WARNING [{ns}] {app.name}: a pod is running but does not become ready",
             f"CRITICAL [{ns}] {app.name}: rollout is stuck, the new version receives no traffic",
         ]),
         root_cause=f"A release of {app.name} has two mistakes: its readiness probe asks for the wrong path or port and, hidden behind "
@@ -209,7 +209,7 @@ def configmap_then_port(world, rng):
     return Fault(
         alert=rng.choice([
             f"WARNING [{ns}] {app.name}: new version is not coming up, 1 pod is not ready",
-            f"CRITICAL [{ns}] {app.name}: rollout has made no progress for several minutes",
+            f"CRITICAL [{ns}] {app.name}: rollout is making no progress",
         ]),
         root_cause=f"A release of {app.name} has two mistakes: it uses a ConfigMap that does not exist and, hidden behind that, "
                    f"PORT differs from the port that its probes and its service use, {app.port}",
@@ -237,7 +237,7 @@ def account_then_init_image(world, rng):
     return Fault(
         alert=rng.choice([
             f"CRITICAL [{ns}] {app.name}: the new version has 0 pods",
-            f"WARNING [{ns}] {app.name}: deployment has been out of date for several minutes, 0 of 1 replicas updated",
+            f"WARNING [{ns}] {app.name}: deployment is out of date, 0 of 1 replicas updated",
         ]),
         root_cause=f"A release of {app.name} has two mistakes: its service account does not exist and, hidden behind that, the image of "
                    f"its init container does not exist",

@@ -8,26 +8,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_VERIFY_MAX_PROMPT_CHARS = 7000
-_VERIFY_MAX_HISTORY_ENTRIES = 6
-_VERIFY_MAX_OUTPUT_CHARS = 100
-_VERIFY_MAX_FIX_STEPS = 8
-_VERIFY_MAX_FIX_STEP_CHARS = 120
-_VERIFY_MIN_SNAPSHOT_CHARS = 600
-_VERIFY_INITIAL_SNAPSHOT_CHARS = 2400
-
-_EVAL_MAX_PROMPT_CHARS = 2600
-_EVAL_MAX_HISTORY_ENTRIES = 4
-_EVAL_MAX_OUTPUT_CHARS = 300
-_EVAL_MIN_OUTPUT_CHARS = 120
-
-
-def _truncate_text(text: str, max_chars: int) -> str:
-    text = text or ""
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars] + "... (truncated)"
-
 PERSONAS = {
     "junior": """You are a Junior SRE mentor evaluating a trainee's incident response.
 Be encouraging and lenient. Give partial credit for partially correct approaches.
@@ -48,49 +28,29 @@ class LLMJudge:
     def __init__(self, llm: LLMClient):
         self.llm = llm
 
-    def _format_verify_history(self, history: list, max_entries: int, output_chars: int) -> str:
-        selected = history[-max_entries:]
-        if not selected:
-            return "  (no prior actions)"
-        return "\n".join(
-            f"  Step {entry['step']}: {entry['command']} -> {_truncate_text(entry.get('output', ''), output_chars)}"
-            for entry in selected
-        )
-
-    def _build_verify_prompt(
-        self,
-        scenario: ScenarioSpec,
-        history: list,
-        cluster_snapshot: str,
-    ) -> tuple[str, dict]:
-        fix_desc = scenario.correct_fix_description
-        fix_steps_source = list(getattr(scenario, "fix_steps", []) or [])
-        fix_steps = fix_steps_source[:_VERIFY_MAX_FIX_STEPS]
-        fix_steps_text = "\n".join(
-            f"  - {_truncate_text(step, _VERIFY_MAX_FIX_STEP_CHARS)}"
-            for step in fix_steps
-        )
-
-        history_entries = min(len(history), _VERIFY_MAX_HISTORY_ENTRIES)
-        history_output_chars = _VERIFY_MAX_OUTPUT_CHARS
-        snapshot_chars = min(len(cluster_snapshot or ""), _VERIFY_INITIAL_SNAPSHOT_CHARS)
-
-        def render() -> str:
-            history_summary = self._format_verify_history(history, history_entries, history_output_chars)
-            snapshot_text = _truncate_text(cluster_snapshot, snapshot_chars)
-            return f"""You are verifying whether a Kubernetes incident was ACTUALLY resolved.
+    def _build_verify_prompt(self, scenario: ScenarioSpec, history: list, cluster_snapshot: str) -> str:
+        """Show everything the agent did, uncut."""
+        fix_steps = "\n".join(f"  - {step}" for step in getattr(scenario, "fix_steps", None) or [])
+        actions = "\n".join(
+            f"  Step {entry['step']}: {entry['command']} -> {entry.get('output') or ''}" for entry in history
+        ) or "  (no prior actions)"
+        return f"""You are verifying whether a Kubernetes incident was ACTUALLY resolved.
 
 INCIDENT:
 - Alert: {scenario.alert_message}
 - Root cause: {scenario.root_cause}
-- Required fix: {fix_desc}
-{f'- Expected fix commands:{chr(10)}{fix_steps_text}' if fix_steps_text else ''}
+- Required fix: {scenario.correct_fix_description}
+{f'- Expected fix commands:{chr(10)}{fix_steps}' if fix_steps else ''}
 
 AGENT'S ACTIONS:
-{history_summary}
+{actions}
 
 CURRENT CLUSTER STATE (kubectl get pods -A):
-{snapshot_text}
+{cluster_snapshot}
+
+A program has already confirmed on the live cluster that the injected fault is gone and every pod in its namespace is healthy.
+Rely on this. Your task is to decide whether the agent removed the cause. A repair other than the required one counts
+if it removes the cause, but not if it only hides the fault. Do not reject a repair because the agent did not prove it.
 
 QUESTION: Did the agent actually fix ALL the issues described above?
 Look for:
@@ -101,49 +61,11 @@ Look for:
 
 Return JSON only: {{"resolved": true/false, "reason": "<1-2 sentence explanation>"}}"""
 
-        prompt = render()
-        while len(prompt) > _VERIFY_MAX_PROMPT_CHARS and history_entries > 3:
-            history_entries -= 1
-            prompt = render()
-        while len(prompt) > _VERIFY_MAX_PROMPT_CHARS and snapshot_chars > _VERIFY_MIN_SNAPSHOT_CHARS:
-            snapshot_chars = max(_VERIFY_MIN_SNAPSHOT_CHARS, snapshot_chars - 400)
-            prompt = render()
-        while len(prompt) > _VERIFY_MAX_PROMPT_CHARS and history_output_chars > 60:
-            history_output_chars = max(60, history_output_chars - 20)
-            prompt = render()
-
-        metadata = {
-            "prompt_chars": len(prompt),
-            "history_entries": min(len(history), history_entries),
-            "history_output_chars": history_output_chars,
-            "snapshot_chars": min(len(cluster_snapshot or ""), snapshot_chars),
-            "fix_step_count": len(fix_steps),
-            "trimmed": (
-                len(history) > history_entries
-                or len(cluster_snapshot or "") > snapshot_chars
-                or history_output_chars < _VERIFY_MAX_OUTPUT_CHARS
-                or len(fix_steps_source) > len(fix_steps)
-            ),
-        }
-        return prompt, metadata
-
-    def _build_evaluate_prompt(
-        self,
-        command: str,
-        output: str,
-        scenario: ScenarioSpec,
-        history: list,
-    ) -> tuple[str, dict]:
-        history_entries = min(len(history), _EVAL_MAX_HISTORY_ENTRIES)
-        output_chars = _EVAL_MAX_OUTPUT_CHARS
-
-        def render() -> str:
-            selected = history[-history_entries:]
-            history_summary = "\n".join(
-                f"  Step {entry['step']}: {entry['command']} -> reward {entry['reward']:.2f}"
-                for entry in selected
-            ) or "  (first step)"
-            return f"""Evaluate this SRE action during a Kubernetes incident.
+    def _build_evaluate_prompt(self, command: str, output: str, scenario: ScenarioSpec, history: list) -> str:
+        earlier = "\n".join(
+            f"  Step {entry['step']}: {entry['command']} -> reward {entry['reward']:.2f}" for entry in history
+        ) or "  (first step)"
+        return f"""Evaluate this SRE action during a Kubernetes incident.
 
 INCIDENT:
 - Alert: {scenario.alert_message}
@@ -153,29 +75,13 @@ INCIDENT:
 
 AGENT ACTION:
 - Command: {command}
-- Output (truncated): {_truncate_text(output, output_chars)}
+- Output: {output}
 
-RECENT HISTORY:
-{history_summary}
+EARLIER ACTIONS:
+{earlier}
 - Total steps taken: {len(history) + 1}
 
 Return JSON only: {{"score": <float -1.0 to 1.0>, "feedback": "<1-2 sentence evaluation>"}}"""
-
-        prompt = render()
-        while len(prompt) > _EVAL_MAX_PROMPT_CHARS and history_entries > 2:
-            history_entries -= 1
-            prompt = render()
-        while len(prompt) > _EVAL_MAX_PROMPT_CHARS and output_chars > _EVAL_MIN_OUTPUT_CHARS:
-            output_chars = max(_EVAL_MIN_OUTPUT_CHARS, output_chars - 40)
-            prompt = render()
-
-        metadata = {
-            "prompt_chars": len(prompt),
-            "history_entries": min(len(history), history_entries),
-            "output_chars": output_chars,
-            "trimmed": len(history) > history_entries or len(output or "") > output_chars,
-        }
-        return prompt, metadata
 
     def verify_resolution(
         self,
@@ -189,14 +95,7 @@ Return JSON only: {{"score": <float -1.0 to 1.0>, "feedback": "<1-2 sentence eva
         the full cluster state and action history to decide if ALL faults
         from the scenario were actually fixed.
         """
-        user_prompt, prompt_stats = self._build_verify_prompt(scenario, history, cluster_snapshot)
-        if prompt_stats["trimmed"]:
-            logger.info(
-                "    Judge verify prompt trimmed: chars=%d history_entries=%d snapshot_chars=%d",
-                prompt_stats["prompt_chars"],
-                prompt_stats["history_entries"],
-                prompt_stats["snapshot_chars"],
-            )
+        user_prompt = self._build_verify_prompt(scenario, history, cluster_snapshot)
 
         try:
             result = self.llm.chat_json(
@@ -222,15 +121,7 @@ Return JSON only: {{"score": <float -1.0 to 1.0>, "feedback": "<1-2 sentence eva
         history: list,
         persona: str = "junior",
     ) -> tuple[float, str]:
-
-        user_prompt, prompt_stats = self._build_evaluate_prompt(command, output, scenario, history)
-        if prompt_stats["trimmed"]:
-            logger.info(
-                "    Judge evaluate prompt trimmed: chars=%d history_entries=%d output_chars=%d",
-                prompt_stats["prompt_chars"],
-                prompt_stats["history_entries"],
-                prompt_stats["output_chars"],
-            )
+        user_prompt = self._build_evaluate_prompt(command, output, scenario, history)
 
         try:
             result = self.llm.chat_json(PERSONAS[persona], user_prompt, temperature=0.3, max_tokens=256)

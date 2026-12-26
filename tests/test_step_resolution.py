@@ -165,6 +165,13 @@ def test_timeout_score_rises_with_progress_but_stays_below_any_fix(make_env):
     assert recovered == pytest.approx(-0.5)
 
 
+def test_judge_sees_the_whole_attempt(make_env):
+    env, seen = make_env(output="start" + "." * 3000 + "Events: secret not found"), []
+    env.judge.verify_resolution = lambda *arguments: seen.append(arguments) or (True, "")
+    step(env)
+    assert seen[0][1][0]["output"].endswith("Events: secret not found")
+
+
 def test_recovery_without_a_fix_earns_nothing(make_env):
     assert run_to_timeout(make_env(), f"kubectl get pods -n {PAYMENTS}") == pytest.approx(-2.0)
 

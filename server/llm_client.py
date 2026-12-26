@@ -15,7 +15,7 @@ import time
 
 logger = logging.getLogger(__name__)
 
-THINKING_TOKENS = 4000  # Claude thinks before it answers, and that counts towards max_tokens
+CLAUDE_MAX_TOKENS = 32_000  # Claude's thinking counts too, and an answer that is cut off is lost. Only what it uses is billed
 
 
 class LLMClient:
@@ -39,7 +39,7 @@ class LLMClient:
     Anthropic mode env vars:
       ANTHROPIC_API_KEY — Anthropic API key
       LLM_MODEL         — model name (default: claude-opus-5-6)
-      LLM_EFFORT        — how hard Claude thinks: low (default), medium, high. It has no temperature setting.
+      LLM_EFFORT        — how hard Claude thinks: low, medium, high (default), xhigh, max. It has no temperature setting.
     """
 
     def __init__(self):
@@ -56,7 +56,7 @@ class LLMClient:
                     "Set it via: export ANTHROPIC_API_KEY=sk-ant-..."
                 )
             from anthropic import Anthropic
-            self.client = Anthropic(api_key=api_key, timeout=120, max_retries=8)
+            self.client = Anthropic(api_key=api_key, timeout=600, max_retries=8)
             logger.info(f"LLM backend: Anthropic ({self.model})")
         elif self.backend == "hf":
             from huggingface_hub import InferenceClient
@@ -76,7 +76,7 @@ class LLMClient:
     def chat(self, system: str, user: str, temperature: float = 0.3, max_tokens: int = 1024) -> str:
         """Send a chat completion request. Returns the raw response text."""
         if self.backend == "anthropic":
-            return self._chat_anthropic(system, user, max_tokens)
+            return self._chat_anthropic(system, user)
         elif self.backend == "hf":
             return self._chat_hf(system, user, temperature, max_tokens)
         return self._chat_openai(system, user, temperature, max_tokens)
@@ -100,14 +100,14 @@ class LLMClient:
             raw = fence_match.group(1).strip()
         return json.loads(raw)
 
-    def _chat_anthropic(self, system: str, user: str, max_tokens: int) -> str:
+    def _chat_anthropic(self, system: str, user: str) -> str:
         """Call the Claude API. The SDK retries rate limits, server errors and dropped connections itself."""
         response = self.client.messages.create(
             model=self.model,
             system=system,
             messages=[{"role": "user", "content": user}],
-            max_tokens=max_tokens + THINKING_TOKENS,
-            output_config={"effort": os.environ.get("LLM_EFFORT", "low")},
+            max_tokens=CLAUDE_MAX_TOKENS,
+            output_config={"effort": os.environ.get("LLM_EFFORT", "high")},
         )
         self.tokens["input"] += response.usage.input_tokens
         self.tokens["output"] += response.usage.output_tokens

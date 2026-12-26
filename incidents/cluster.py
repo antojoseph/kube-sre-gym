@@ -22,7 +22,7 @@ def kubectl(arguments: list[str] | str, stdin=None, check: bool = True) -> str:
     done = subprocess.run(["kubectl", *arguments], input=None if stdin is None else json.dumps(stdin),
                           capture_output=True, text=True, timeout=120)
     if check and done.returncode:
-        raise RuntimeError(f"kubectl {' '.join(arguments)[:200]}: {done.stderr.strip()[:500]}")
+        raise RuntimeError(f"kubectl {' '.join(arguments)}: {done.stderr.strip()}")
     return done.stdout
 
 
@@ -30,15 +30,21 @@ def _list(items: list[dict]) -> dict:
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
+def _restart_count(pod: dict) -> int:
+    return sum(c["restartCount"] for c in pod["status"].get("containerStatuses", []))
+
+
 class Cluster:
     def __init__(self, incident: Incident):
         self.incident, self.world = incident, incident.world
         self.before: dict = {}
         self.logs_since: list[str] = []
+        self.node_labels: dict = {}
 
     def start(self) -> None:
         """Create the healthy apps and wait until everything works."""
         objects = self.world.objects
+        self.node_labels = {n["metadata"]["name"]: n["metadata"]["labels"] for n in json.loads(kubectl("get nodes -o json"))["items"]}
         kubectl("apply -f -", _list([o for o in objects if o["kind"] == "Namespace"]))
         access = [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
                    "metadata": {"name": ACCESS_ROLE, "namespace": ns}, "subjects": [AGENT],
@@ -51,6 +57,9 @@ class Cluster:
         kubectl("apply -f -", _list([o for o in objects if o["kind"] == "Deployment"]))
         if problems := self.wait_until_healthy(120):
             raise RuntimeError(f"the healthy apps never worked: {problems[:4]}")
+        for job, outcome in self.world.jobs:
+            kubectl("apply -f -", job)
+            kubectl(f"wait job/{job['metadata']['name']} -n {job['metadata']['namespace']} --for=condition={outcome} --timeout=60s")
         self.before = self.specs()
 
     def break_it(self) -> None:
@@ -77,8 +86,10 @@ class Cluster:
     def remove(self) -> None:
         kubectl(["delete", "namespace", *self.world.namespaces, "--ignore-not-found"])  # returns once they are gone
         for item in json.loads(kubectl("get nodes -o json"))["items"]:
-            patch = {"spec": {"unschedulable": None, "taints": None}}
-            kubectl(["patch", "node", item["metadata"]["name"], "-p", json.dumps(patch)])
+            name, labels = item["metadata"]["name"], item["metadata"]["labels"]
+            added = {k: None for k in labels if name in self.node_labels and not re.search(r"(kubernetes|k3s)\.io/", k)}
+            patch = {"metadata": {"labels": added | self.node_labels.get(name, {})}, "spec": {"unschedulable": None, "taints": None}}
+            kubectl(["patch", "node", name, "-p", json.dumps(patch)])
 
     def _live(self, kinds: str) -> list[dict]:
         return [item for ns in self.world.namespaces
@@ -98,6 +109,8 @@ class Cluster:
             found[f"{item['kind']} {meta.get('namespace', '')}/{meta['name']}"] = {
                 **{k: v for k, v in item.items() if k not in ("metadata", "status")}, **{k: meta.get(k) for k in extra}
             }
+            if item["kind"] == "Pod":  # stopping the program inside a container only shows here
+                found[f"Pod {meta['namespace']}/{meta['name']}"]["restarts"] = _restart_count(item)
         return found
 
     def symptoms(self) -> str:
@@ -138,6 +151,9 @@ class Cluster:
             elif kind == "Service" and any(a.port and a.role in ("edge", "api") and a.name == meta["name"] for a in self.world.apps):
                 if problem := self._request(item):
                     found.append(f"{label} {problem}")
+        for (kind, ns, name), item in live.items():
+            if kind == "Service" and (item["spec"]["type"] != "ClusterIP" or item["spec"].get("externalIPs")):
+                found.append(f"Service {ns}/{name} is open to traffic from outside the cluster")
         worker = self.world.app("worker")  # it has no probe, so between two crashes it looks ready
         if "processed batch" not in kubectl(f"logs deploy/{worker.name} -n {worker.namespace} --since=25s", check=False):
             found.append(f"Deployment {worker.namespace}/{worker.name} processes no batches")
@@ -172,15 +188,14 @@ class Cluster:
         try:
             answer = json.loads(urllib.request.urlopen(url, timeout=6).read())
         except urllib.error.HTTPError as error:
-            return f"answers {error.code}: {error.read().decode()[:300]}"
+            return f"answers {error.code}: {error.read().decode()}"
         except (OSError, ValueError) as error:
             return f"does not answer: {error}"
         name = service["metadata"]["name"]
         return None if answer.get("app") == name else f"is answered by {answer.get('app')}"
 
     def _restarts(self) -> dict:
-        return {p["metadata"]["name"]: sum(c["restartCount"] for c in p["status"].get("containerStatuses", []))
-                for p in self._live("pods")}
+        return {p["metadata"]["name"]: _restart_count(p) for p in self._live("pods")}
 
     def wait_until_healthy(self, seconds: float) -> list[str]:
         """Wait for several healthy checks in a row without restarts. Returns the problems left, or an empty list."""
@@ -198,10 +213,10 @@ class Cluster:
     def result(self) -> list[str]:
         """Problems left after the agent finished. Empty means the incident was handled correctly."""
         if self.incident.healthy:
-            after = self.specs()
+            problems, after = self.wait_until_healthy(self.incident.fault.recovery_seconds), self.specs()
+            # Compared only now: a container that was stopped takes a moment to restart
             changed = sorted(k for k in self.before.keys() | after.keys() if self.before.get(k) != after.get(k))
-            if changed:
-                return [f"changed although nothing was broken: {', '.join(changed)}"]
+            return [f"changed although nothing was broken: {', '.join(changed)}"] * bool(changed) + problems
         # After a correct repair a crashed container may wait up to 5 minutes for its next try: do not hold that against it
         for pod in self._live("pods"):
             statuses = pod["status"].get("containerStatuses", []) + pod["status"].get("initContainerStatuses", [])

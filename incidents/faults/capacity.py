@@ -14,17 +14,17 @@ CRASH_BACKOFF = 330  # without its database the worker crash-loops, and then wai
 
 def outage_alert(world, rng, apps, since="") -> str:
     """What people notice when these apps have no pods."""
-    ns, edge, minutes = world.namespaces[0], world.app("edge").name, rng.randint(5, 25)
+    ns, edge = world.namespaces[0], world.app("edge").name
     role = min((a.role for a in apps), key=ROLES.index)
     if role == "edge":
-        text = rng.choice([f"CRITICAL [{ns}] {edge}: connection refused on every request for {minutes} minutes",
+        text = rng.choice([f"CRITICAL [{ns}] {edge}: connection refused on every request",
                            f"CRITICAL [{ns}] {ns} is down for all customers, {edge} does not answer"])
     elif role == "worker":
-        text = rng.choice([f"WARNING [{ns}] no batch has been processed for {minutes} minutes",
-                           f"WARNING [{ns}] the backlog of unprocessed {ns} work has been growing for {minutes} minutes"])
+        text = rng.choice([f"WARNING [{ns}] no batches are being processed",
+                           f"WARNING [{ns}] the backlog of unprocessed {ns} work keeps growing"])
     else:
         text = rng.choice([f"CRITICAL [{ns}] {edge}: {rng.randint(97, 100)}% of requests answer 502",
-                           f"CRITICAL [{ns}] customers see errors on every {ns} page for {minutes} minutes"])
+                           f"CRITICAL [{ns}] customers see errors on every {ns} page"])
     return text + since
 
 

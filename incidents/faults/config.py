@@ -26,7 +26,7 @@ def _delete_pods(ns: str, apps: list) -> list[str]:
 def _alert(world: World, rng: random.Random, apps: list) -> str:
     ns, edge = world.namespaces[0], world.app("edge").name
     if all(a.role == "worker" for a in apps):
-        return rng.choice([f"WARNING [{ns}] {apps[0].name}: no batch processed for 10 minutes",
+        return rng.choice([f"WARNING [{ns}] {apps[0].name}: no batches are being processed",
                            f"CRITICAL [{ns}] {apps[0].name}: the backlog keeps growing, nothing is being processed"])
     return rng.choice([f"CRITICAL [{ns}] {edge}: requests fail with 5xx errors",
                        f"CRITICAL [{ns}] customers get error pages from {edge}",
@@ -70,7 +70,7 @@ def missing_config(world, rng):
         fixed = {"volumes": [{"name": "runtime", "configMap": {"name": "app-runtime"}}],
                  "containers": [{"name": app.name, "envFrom": good["envFrom"], "env": [e for e in good["env"] if "valueFrom" in e]}]}
         return Fault(
-            alert=rng.choice([f"WARNING [{ns}] {app.name}: the rollout has not finished after 10 minutes",
+            alert=rng.choice([f"WARNING [{ns}] {app.name}: the rollout does not finish",
                               f"WARNING [{ns}] {app.name}: a pod of the latest release does not become ready"]),
             root_cause=f"The last release of {app.name} refers to {now[-1]}, which does not exist",
             fix=f"Make {app.name} refer to {config}, app-runtime and the key password in {secret} again",

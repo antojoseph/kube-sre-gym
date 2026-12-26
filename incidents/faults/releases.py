@@ -26,7 +26,7 @@ def patch(world, app, **fields) -> str:
 def rollout_alert(rng, app) -> str:
     """The old pods still serve, so all anybody sees is a release that does not finish."""
     return rng.choice([
-        f"WARNING [{app.namespace}] {app.name}: rollout has made no progress for {rng.randint(10, 25)} minutes",
+        f"WARNING [{app.namespace}] {app.name}: rollout is making no progress",
         f"WARNING [{app.namespace}] {app.name}: the latest release has not become available, pods from the previous one still run",
         f"CRITICAL [{app.namespace}] {app.name}: number of ready pods does not match the latest release",
     ])
@@ -35,7 +35,7 @@ def rollout_alert(rng, app) -> str:
 def restart_alert(rng, app) -> str:
     return rng.choice([
         f"CRITICAL [{app.namespace}] {app.name}: pods from the latest release keep restarting",
-        f"WARNING [{app.namespace}] {app.name}: more than {rng.randint(3, 6)} container restarts in {rng.randint(8, 15)} minutes",
+        f"WARNING [{app.namespace}] {app.name}: the number of container restarts keeps rising",
     ])
 
 
@@ -222,7 +222,7 @@ def bad_config(world, rng):
     else:  # the pods stay Ready, but requests fail
         alert = rng.choice([
             f"CRITICAL [{ns}] {edge.name}: {rng.randint(96, 100)}% of requests answer 502",
-            f"CRITICAL [{ns}] customers report errors on every page of {ns} for the last {rng.randint(5, 20)} minutes",
+            f"CRITICAL [{ns}] customers report errors on every page of {ns}",
             f"WARNING [{ns}] {app.name}: error rate above {rng.choice([50, 75, 90])}% since the latest release, all pods are up",
         ])
     return Fault(

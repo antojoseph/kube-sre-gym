@@ -9,7 +9,7 @@ import random
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .world import App, World, container, make_world
+from .world import App, World, container, make_world, set_version
 
 HISTORIES = ("clean", "good_on_top", "both_bad")
 
@@ -99,8 +99,7 @@ def releases(world: World, app: App, rng: random.Random, breaks: list[Callable[[
         if history != "clean":
             manifest["spec"]["revisionHistoryLimit"] = 1  # drops the good release, but only when a rollout completes
         edit(manifest)
-        labels = manifest["spec"]["template"]["metadata"]["labels"]
-        labels["version"] = f"{labels['version']}.{harmless + 1}"
+        set_version(manifest, f"{manifest['spec']['template']['metadata']['labels']['version']}.{harmless + 1}")
         if harmless:
             container(manifest).setdefault("env", []).append({"name": "LOG_FORMAT", "value": rng.choice(["json", "text"])})
         return [manifest]

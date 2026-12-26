@@ -8,7 +8,7 @@ import pytest
 
 from incidents.fault import HISTORIES, build, load_kinds, releases
 from incidents.run import names
-from incidents.world import DOMAINS, container, make_world
+from incidents.world import CHANGE_CAUSE, DOMAINS, container, make_world
 
 TRAIN, TEST = names("train", 6), names("test", 6)
 
@@ -71,3 +71,24 @@ def test_release_histories(history):
     assert set(images) <= {"a", "b"} and (len(set(images)) == 2) == (history == "both_bad")
     versions = [m["spec"]["template"]["metadata"]["labels"]["version"] for (m,) in actions]
     assert len(set(versions)) == len(versions), "each release must become its own revision"
+
+
+def test_nothing_but_a_look_at_the_cluster_tells_false_alarms_apart():
+    incidents = [i for i in map(build, names("train", 12)) if not i.healthy]
+    jobs = [[outcome for _, outcome in i.world.jobs] for i in incidents]
+    assert [] in jobs and ["Complete"] in jobs and ["Failed", "Complete"] in jobs
+    noted = [any(CHANGE_CAUSE in o["metadata"].get("annotations", {}) for o in i.world.objects) for i in incidents]
+    assert any(noted) and not all(noted)
+    for alert in (build(name).fault.alert for name in TRAIN + TEST):
+        assert not re.search(r"\d+ minutes|several minutes", alert), "the ages in the cluster would contradict it"
+
+
+def test_old_jobs_could_reach_an_isolated_database():
+    worlds = [build(f"test:network_policy:{seed}").world for seed in range(40)]
+    isolated = [w for w in worlds if w.jobs and any(o["kind"] == "NetworkPolicy" for o in w.objects)]
+    assert isolated
+    for world in isolated:
+        policies = [o["spec"] for o in world.objects if o["kind"] == "NetworkPolicy"]
+        callers = next(p["ingress"][0]["from"] for p in policies if p["podSelector"].get("matchLabels") == {"app": world.app("db").name})
+        labels = world.jobs[0][0]["spec"]["template"]["metadata"]["labels"]
+        assert {"podSelector": {"matchLabels": labels}} in callers

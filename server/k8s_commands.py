@@ -172,8 +172,8 @@ class CommandHandler:
                 _format_age(e.last_timestamp or e.metadata.creation_timestamp),
                 e.type or "Normal",
                 e.reason or "",
-                f"{e.involved_object.kind}/{e.involved_object.name}"[:20],
-                (e.message or "")[:160],
+                f"{e.involved_object.kind}/{e.involved_object.name}",
+                e.message or "",
             ])
         return tabulate(rows, headers=["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"], tablefmt="plain")
 

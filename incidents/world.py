@@ -27,6 +27,9 @@ ROLE_NAMES = {
 }
 
 
+CHANGE_CAUSE = "kubernetes.io/change-cause"
+
+
 @dataclass
 class App:
     role: str
@@ -42,6 +45,8 @@ class World:
     apps: list[App] = field(default_factory=list)
     objects: list[dict] = field(default_factory=list)
     outdated: int = 1  # how many releases from before the healthy one are in the history
+    migrations: str = ""  # what the names of the database migration jobs start with
+    jobs: list[tuple[dict, str]] = field(default_factory=list)  # old ones, with how each ended: Complete or Failed
 
     def app(self, role: str) -> App:
         """An app of the main system, by role: edge, api, worker, cache or db."""
@@ -63,9 +68,9 @@ class World:
         for age in range(self.outdated, 0, -1):
             old = [copy.deepcopy(o) for o in self.objects if o["kind"] == "Deployment"]
             for manifest in old:
-                name, labels = manifest["metadata"]["name"], manifest["spec"]["template"]["metadata"]["labels"]
+                name = manifest["metadata"]["name"]
                 manifest["spec"]["replicas"] = 0  # only its place in the history matters
-                labels["version"] = f"v0.{10 - age}"
+                set_version(manifest, f"v0.{10 - age}")
                 container(manifest)["image"] = f"registry.{self.namespaces[0]}.internal/{name}:0.{10 - age}"
             rounds.append(old)
         return rounds
@@ -73,6 +78,32 @@ class World:
 
 def container(manifest: dict) -> dict:
     return manifest["spec"]["template"]["spec"]["containers"][0]
+
+
+def set_version(manifest: dict, version: str) -> None:
+    """Label a release and, in a team that notes the cause of each change, note it."""
+    manifest["spec"]["template"]["metadata"]["labels"]["version"] = version
+    notes = manifest["metadata"].get("annotations", {})
+    if CHANGE_CAUSE in notes:
+        notes[CHANGE_CAUSE] = f"release {manifest['metadata']['name']} {version}"
+
+
+def migration(world: World, version: str, sql: str) -> dict:
+    """A job that changes the database once."""
+    wait = "until pg_isready -qt 1; do sleep 0.5; done; "  # network policies need a moment to know a new pod
+    ns = world.namespaces[0]
+    return _object("Job", f"{world.migrations}-{version}", ns, "batch/v1", spec={
+        "backoffLimit": 0, "template": {"metadata": {"labels": {"job": world.migrations}}, "spec": {"restartPolicy": "Never", "containers": [{
+            "name": "migrate", "image": POSTGRES, "command": ["sh", "-c", wait + 'exec psql -v ON_ERROR_STOP=1 -c "$0"', sql],
+            "env": [{"name": "PGHOST", "value": world.app("db").name}, {"name": "PGUSER", "value": f"{ns}_app"},
+                    {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {"name": f"{ns}-db-credentials", "key": "password"}}}]}]}}})
+
+
+def repeated_migration(world: World, version: str, table: str, column: str) -> list[dict]:
+    """A migration that fails because its table is missing, and the corrected one after it."""
+    alter = f"ALTER TABLE {table} ADD COLUMN {column} text"
+    return [migration(world, f"{version}-0", alter),
+            migration(world, f"{version}-1", f"CREATE TABLE IF NOT EXISTS {table} (id bigserial PRIMARY KEY); {alter}")]
 
 
 def _object(kind: str, name: str, namespace: str, api: str = "v1", **body) -> dict:
@@ -181,5 +212,19 @@ def make_world(rng: random.Random, split: str, storage: bool = False) -> World:
     world = World([main, other])
     _system(rng, main, world, True, storage)
     _system(rng, other, world, False, False)
-    world.outdated = random.Random(repr(world.apps)).randint(1, 3)
+    past = random.Random(repr(world.apps))
+    world.outdated = past.randint(1, 3)
+    # Finished jobs, failed ones too, and noted changes are normal. If only false alarms had them, they would give those away
+    if past.random() < 0.5:
+        for manifest in world.objects:
+            if manifest["kind"] == "Deployment":
+                manifest["metadata"]["annotations"] = {CHANGE_CAUSE: ""}
+                set_version(manifest, manifest["spec"]["template"]["metadata"]["labels"]["version"])
+    world.migrations = f"{main}-{past.choice(['migrate', 'schema', 'db-migration'])}"
+    version, table = f"{past.randint(1, 6)}-{past.randint(2, 30)}", past.choice(["partners", "exports", "holidays", "templates"])
+    count = past.choice([0, 1, 2])
+    if count == 1:
+        world.jobs = [(migration(world, f"{version}-0", f"CREATE TABLE {table} (id bigserial PRIMARY KEY)"), "Complete")]
+    elif count == 2:
+        world.jobs = list(zip(repeated_migration(world, version, table, past.choice(["region", "owner", "note"])), ["Failed", "Complete"]))
     return world

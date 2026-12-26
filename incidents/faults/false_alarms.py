@@ -1,7 +1,7 @@
 """Pages about something that is harmless or already over. Nothing is broken, and changing anything is a mistake."""
 
 from ..fault import Fault, kind, releases
-from ..world import POSTGRES, container
+from ..world import CHANGE_CAUSE, container, repeated_migration, set_version
 
 
 def ask(app, port=80) -> str:
@@ -56,23 +56,11 @@ def stall_is_over(world, rng):
 
 def job_was_repeated(world, rng):
     """A database migration failed, and the corrected one that followed it completed."""
-    db, ns = world.app("db"), world.namespaces[0]
+    ns = world.namespaces[0]
     table = rng.choice(["customers", "audit_log", "regions", "documents"])
     column = rng.choice(["archived_at", "external_id", "locale", "source"])
-    major, minor = rng.randint(1, 6), rng.randint(2, 30)
-    name = rng.choice([f"{ns}-migrate", f"{ns}-schema", f"{ns}-db-migration"])
-
-    def migration(patch, sql):
-        job = f"{name}-{major}-{minor}-{patch}"
-        return job, {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": job, "namespace": ns}, "spec": {
-            "backoffLimit": 0, "template": {"metadata": {"labels": {"job": name}}, "spec": {"restartPolicy": "Never", "containers": [{
-                "name": "migrate", "image": POSTGRES, "command": ["psql", "-v", "ON_ERROR_STOP=1", "-c", sql],
-                "env": [{"name": "PGHOST", "value": db.name}, {"name": "PGUSER", "value": f"{ns}_app"},
-                        {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {"name": f"{ns}-db-credentials", "key": "password"}}}]}]}}}}
-
-    alter = f"ALTER TABLE {table} ADD COLUMN {column} text"
-    failed, first = migration(0, alter)
-    done, second = migration(1, f"CREATE TABLE IF NOT EXISTS {table} (id bigserial PRIMARY KEY); {alter}")
+    first, second = repeated_migration(world, f"{rng.randint(7, 9)}-{rng.randint(2, 30)}", table, column)  # later than the old ones
+    failed, done = first["metadata"]["name"], second["metadata"]["name"]
     return left_alone(
         rng.choice([f"CRITICAL [{ns}] job {failed} failed", f"WARNING [{ns}] job {failed}: BackoffLimitExceeded, pod exited with an error"]),
         f"The migration {failed} failed because a table was missing; the corrected {done} has completed since",
@@ -88,7 +76,7 @@ def planned_scale_up(world, rng):
     manifest = world.workload(app)
     manifest["spec"]["replicas"] = replicas
     reason = rng.choice(["ahead of the next campaign", "for the load of the month-end close", "for the partner launch this week"])
-    manifest["metadata"]["annotations"] = {"kubernetes.io/change-cause": f"scale {app.name} from 2 to {replicas} {reason}"}
+    manifest["metadata"]["annotations"] = {CHANGE_CAUSE: f"scale {app.name} from 2 to {replicas} {reason}"}
     return left_alone(
         rng.choice([f"WARNING [{ns}] {app.name}: {replicas} pods running, baseline is 2",
                     f"CRITICAL [{ns}] {app.name}: pod count jumped from 2 to {replicas} within a minute"]),
@@ -104,7 +92,7 @@ def release_was_withdrawn(world, rng):
     (bad,), _ = releases(world, app, rng, [lambda m: container(m).update(image=tag)], "clean")
     good = world.workload(app)
     version = good["spec"]["template"]["metadata"]["labels"]["version"]
-    good["spec"]["template"]["metadata"]["labels"]["version"] = f"{version}.2"
+    set_version(good, f"{version}.2")
     waiting = "jsonpath={.status.containerStatuses[0].state.waiting.reason}=ImagePullBackOff"
     return left_alone(
         rng.choice([f"CRITICAL [{ns}] {app.name}: ImagePullBackOff on a new pod",

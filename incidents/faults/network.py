@@ -11,10 +11,10 @@ def _alert(world, rng, broken: str) -> str:
     """What users notice when the app with this role cannot be reached."""
     ns, edge = world.namespaces[0], world.app("edge").name
     if broken == "edge":
-        return rng.choice([f"CRITICAL [{ns}] uptime check on http://{edge}.{ns}/ has failed for 5 minutes",
+        return rng.choice([f"CRITICAL [{ns}] uptime check on http://{edge}.{ns}/ fails",
                            f"CRITICAL [{ns}] {edge}: users cannot open the site, traffic dropped to zero"])
     return rng.choice([f"CRITICAL [{ns}] {edge}: every request answers 502",
-                       f"WARNING [{ns}] {edge}: availability fell from 99.9% to 0% in the last 5 minutes",
+                       f"WARNING [{ns}] {edge}: availability fell from 99.9% to 0%",
                        f"CRITICAL [{ns}] customers report that nothing in {ns} loads"])
 
 
@@ -132,6 +132,8 @@ def network_policy(world, rng):
         callers = {"api": ["edge"], "cache": ["api"], "db": ["api", "worker"]}
         allow = {role: _policy(ns, naming.format(names[role]), names[role], ingress=[
             {"from": _peers([names[c] for c in who]), "ports": [{"port": apps[role].port}]}]) for role, who in callers.items()}
+        if world.jobs:  # they had to reach the database too
+            allow["db"]["spec"]["ingress"][0]["from"] += _peers([world.migrations], "job")
         world.objects += [deny, open_edge, *allow.values()]
         role, how = rng.choice(list(callers)), rng.choice(["deleted", "port", "caller"])
         policy, callee = world.get("NetworkPolicy", allow[role]["metadata"]["name"]), names[role]
@@ -161,7 +163,7 @@ def network_policy(world, rng):
         alert = _alert(world, rng, role)
         if how == "caller" and caller == names["worker"]:  # only the worker notices
             alert = rng.choice([f"WARNING [{ns}] {caller}: keeps restarting",
-                                f"CRITICAL [{ns}] {caller}: no batch processed for 10 minutes"])
+                                f"CRITICAL [{ns}] {caller}: no batches are being processed"])
         return Fault(
             alert=alert,
             root_cause=f"Traffic to {callee} is blocked by the network policies of {ns}: {cause}",

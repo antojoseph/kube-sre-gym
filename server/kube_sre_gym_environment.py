@@ -592,7 +592,7 @@ class KubeSreGymEnvironment(Environment):
             "command_namespace": command_namespace or "",
             "mutating": is_mutating,
             "command_succeeded": command_succeeded,
-            "output": output[:200],
+            "output": output,
             "reward": reward,
             "feedback": feedback,
         }
@@ -649,7 +649,7 @@ class KubeSreGymEnvironment(Environment):
                         self.history + [{
                             "step": self._step_count,
                             "command": canonical_cmd,
-                            "output": output[:200],
+                            "output": output,
                         }],
                         cluster_snapshot,
                     )
@@ -678,7 +678,6 @@ class KubeSreGymEnvironment(Environment):
 
         current_history_entry["reward"] = reward
         current_history_entry["feedback"] = feedback
-        current_history_entry["output"] = output[:200]
         self.history.append(current_history_entry)
 
         if done:
