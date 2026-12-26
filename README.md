@@ -212,6 +212,24 @@ modal run modal_eval/app.py --stage run     # pi with Qwen3-8B, three attempts p
 
 Transcripts go to `results/`. "Solved" needs both the cluster checks and Claude; "cluster really fixed" ignores Claude. Training uses the gym's own command loop instead of pi, so the two are not directly comparable.
 
+### Generated Incidents
+
+The incidents above always look the same, so a model could learn them by heart. `incidents/` generates new ones from a kind and a seed, such as `train:oom_kill:3`. The same name always gives the same incident.
+
+- **Apps:** five apps that really use each other (Postgres logins, Redis, HTTP calls, the Kubernetes API) plus an unrelated second system. Names, ports, limits, passwords and the wording of the alert vary.
+- **Kinds:** 21, from memory limits, images, probes, quotas and taints to services, network policies, missing config, wrong passwords, storage, init containers and permissions. Some have a second fault that shows only after the first is repaired.
+- **False alarms:** in `false_alarm` nothing is broken, and any change counts as a failure.
+- **Held out:** `network_policy`, `missing_permission`, `liveness_kill` and `hidden_second_unseen` exist only in the test split. The two splits share no business areas, so no app names either.
+- **Releases:** often the last two releases are both bad, or a harmless one came after the bad one. `kubectl rollout undo` then repairs nothing.
+- **Judging:** by behaviour. Any repair that makes the apps work again counts; removing the check, the dependency or the data does not.
+
+```bash
+modal run modal_eval/app.py --suite generated --stage check                       # CPU only: the known fixes
+modal run modal_eval/app.py --suite generated --stage run --seeds 3 --attempts 1  # pi, once on three test incidents of each kind
+```
+
+Inside a cluster made by `modal_eval/k3s.sh`, `python -m incidents.run` tries them without a model. Its `--agent` is `known-fix`, `nothing`, `undo`, `undo-oldest` or `restart`. To add a kind, write a function with `@kind(...)` in `incidents/faults/`.
+
 ## Project Structure
 
 ```
@@ -236,6 +254,8 @@ kube-sre-gym/
 |   +-- llm_client.py           # OpenAI/HF/Anthropic LLM client
 |   +-- constants.py            # Cluster topology, healthy state
 +-- sample_app/                 # Healthy deployment manifests
++-- incidents/                  # Generated incidents: apps, faults and checks
++-- modal_eval/                 # Evaluation of a model on k3s in Modal sandboxes
 +-- deploy/
 |   +-- setup.sh                # Full setup: k3s, venvs, models, sample app
 |   +-- start.sh                # Simple single-GPU launcher

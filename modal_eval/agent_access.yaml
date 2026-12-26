@@ -19,6 +19,8 @@ rules:
               resourcequotas, limitranges, persistentvolumeclaims, serviceaccounts]
   verbs: ["*"]
 - {apiGroups: [apps, batch, autoscaling, policy, networking.k8s.io], resources: ["*"], verbs: ["*"]}
+# Kubernetes itself stops the agent from granting anything it does not have
+- {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], verbs: [create, update, patch, delete]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

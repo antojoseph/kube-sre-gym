@@ -3,6 +3,8 @@
   modal run modal_eval/app.py --stage check   # CPU only: apply the known fix to every incident; Claude must agree
   modal run modal_eval/app.py --stage run     # one GPU serves the model, pi uses it, and Claude judges each repair
 
+Add "--suite generated" for the randomised incidents in incidents/, with --split train|test and --seeds N of each kind.
+
 Each VM sandbox runs one k3s cluster, which needs a real Linux kernel, and one incident at a time. The model runs
 in a GPU sandbox reached with a Modal connect token, so nothing is open to the public. Everything stops when the run ends.
 It needs a Modal secret called "anthropic-secret" that holds ANTHROPIC_API_KEY.
@@ -116,7 +118,8 @@ def summarise(results: list[dict]) -> str:
                   "How they ended: " + ", ".join(f"{n} {why}" for why, n in Counter(r["ended"] for r in valid).items()), ""]
     by_incident = defaultdict(list)
     for row in valid:
-        by_incident[row["incident"]].append(row)
+        name = row["incident"]
+        by_incident[name.rpartition(":")[0] if name.startswith(("train:", "test:")) else name].append(row)  # drop the seed
     for name, group in sorted(by_incident.items()):
         steps = sum(len(r["steps"]) for r in group) / len(group)
         lines.append(f"  {name:45} solved {rate(group, 'solved'):14} commands {steps:4.1f}")
@@ -126,6 +129,9 @@ def summarise(results: list[dict]) -> str:
     lines += ["", f"Judge: rejected {len(refused)} of {len(fixed)} repairs the cluster shows as fixed, "
               f"{failures} of them because the call to Claude failed"]
     lines += [f"  {r['incident']}: {r['judge'][:200]}" for r in refused[:10]]
+    lost = sum(r.get("lost_tool_call", False) for r in valid)
+    if lost:
+        lines.append(f"WARNING: {lost} episodes ended on a tool call that the model server returned as plain text")
     limited = sum("toomanyrequests" in s["output"] for r in valid for s in r["steps"])
     if limited:
         lines.append(f"WARNING: Docker Hub rate limits showed up in {limited} outputs, which can mislead the agent")
@@ -140,14 +146,17 @@ def main(
     attempts: int = 3,
     vms: int = 12,
     only: str = "",
+    suite: str = "classic",
+    split: str = "test",
+    seeds: int = 1,
 ):
-    if stage not in ("check", "run"):
-        raise SystemExit("--stage must be check or run")
+    if stage not in ("check", "run") or suite not in ("classic", "generated") or split not in ("train", "test"):
+        raise SystemExit("--stage must be check or run, --suite classic or generated, --split train or test")
     if judge_model not in JUDGE_PRICES:
         raise SystemExit(f"--judge-model must be one of {', '.join(JUDGE_PRICES)}")
     folder = REPO / "results"
     folder.mkdir(exist_ok=True)
-    path = folder / f"{stage}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    path = folder / f"{stage}-{suite}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
 
     results = []
 
@@ -160,8 +169,9 @@ def main(
 
     claude = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
     claude.hydrate()  # fail now if it is missing, before anything is billed
-    environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model}
-    arguments, server = [], None
+    environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model,
+                   "SAMPLE_APPS": "yes" if suite == "classic" else "no"}
+    arguments, server = ["--suite", suite, "--split", split, "--seeds", str(seeds)], None
     if only:
         arguments += ["--only", only]
     if stage == "check":

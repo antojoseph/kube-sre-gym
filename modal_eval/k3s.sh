@@ -30,13 +30,18 @@ fail() { echo "FAILED: $1"; tail -40 /var/log/k3s.log; kubectl get pods -A 2>/de
 wait_for() { for _ in $(seq "$1"); do eval "$3" >/dev/null 2>&1 && return; sleep 1; done; fail "$2"; }
 
 wait_for 120 "k3s node never became ready" "kubectl get nodes | grep -q ' Ready'"
-kubectl apply -f sample_app/namespaces.yaml >/dev/null
-for ns in payments frontend auth; do kubectl apply -f "sample_app/base/$ns/" >/dev/null; done
+# The generated incidents in incidents/ bring their own apps: SAMPLE_APPS=no
+if [ "${SAMPLE_APPS:-yes}" = yes ]; then
+  kubectl apply -f sample_app/namespaces.yaml >/dev/null
+  for ns in payments frontend auth; do kubectl apply -f "sample_app/base/$ns/" >/dev/null; done
+  # Otherwise the agent could start a pod that mounts the node's disk, and read this repo or the admin login
+  kubectl label namespace payments frontend auth pod-security.kubernetes.io/enforce=baseline >/dev/null
+fi
 wait_for 180 "the sample apps never became ready" \
   "kubectl wait --for=condition=Available deployment --all -A --timeout=1s"
 
 # The agent gets its own restricted login, and cannot see this repo, the admin login or the keys in our environment.
-kubectl apply -f modal_eval/agent_access.yaml >/dev/null
+kubectl apply -f modal_eval/agent_access.yaml >/dev/null 2>&1 || [ "${SAMPLE_APPS:-yes}" = no ]  # its bindings need the sample namespaces
 install -d -m 700 -o sre -g sre /home/sre/.kube
 kubectl config view --raw --minify > /home/sre/.kube/config
 kubectl --kubeconfig /home/sre/.kube/config config unset users.default >/dev/null

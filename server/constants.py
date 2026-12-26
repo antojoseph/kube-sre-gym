@@ -146,7 +146,7 @@ HEALTHY_STATE = {
 # Taints are node-wide, but workers share nodes. Each worker injects its own taint key, and its
 # pods tolerate every other worker's key, so a node_taint fault only blocks the worker it is for.
 FAULT_TAINT_PREFIX = "ops.example.com/maintenance"
-MAX_WORKERS = 64
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "64"))
 
 
 def fault_taint_key(worker_id: int) -> str:
