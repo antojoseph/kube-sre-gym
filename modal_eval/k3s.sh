@@ -39,8 +39,10 @@ rules:
 POLICY
 install -D -m 755 modal_eval/agent_kubectl.py /opt/agent/bin/kubectl
 
+# Keep previous logs even when both the current and previous container have exited.
 # The controllers' own logins would expire when the clock is set right, so they share the certificate of their process
 k3s server --disable traefik,servicelb,metrics-server --flannel-backend=host-gw \
+  --kubelet-arg=maximum-dead-containers-per-container=3 \
   --kube-controller-manager-arg=use-service-account-credentials=false \
   --kube-apiserver-arg=audit-policy-file=/var/log/sre-audit/policy.yaml \
   --kube-apiserver-arg=audit-log-path=/var/log/sre-audit/events.jsonl \

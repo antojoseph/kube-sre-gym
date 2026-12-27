@@ -74,3 +74,21 @@ def test_log_retries(monkeypatch):
     assert cli.read_logs(["logs", "app", "--previous"]) is success
     assert cli.read_logs(["logs", "app"]) is failed
     assert run.call_count == 5
+
+
+def test_kubelet_error_inside_successful_http_response(monkeypatch):
+    lost = Mock(returncode=0, stdout=b"unable to retrieve container logs for containerd://abcdef", stderr=b"")
+    run = Mock(return_value=lost)
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    result = cli.read_logs(["logs", "app", "--previous"])
+    assert run.call_count == 3 and result.returncode == 1
+    assert not result.stdout and b"unable to retrieve" in result.stderr
+
+
+def test_attached_busybox_and_explicit_curl_command():
+    for image, cmd in (("busybox:1.36", "wget"), (cli.CURL, "curl")):
+        args = ["run", "probe", "--image", image, "--command", "--", cmd, "http://site/"]
+        result = cli.probe_args(args[:2] + ["-i"] + args[2:])
+        assert result.count("--command") == 1 and "/entrypoint.sh" not in result
+        assert result[-2:] == args[-2:] and 'sleep 1; exec "$@"' in result

@@ -224,7 +224,7 @@ This runs seed 0 for all 21 kinds. Use `--only test:scale_zero:0` for a single i
 
 The JSONL includes the provider, model and Pi token counts per incident. `agent_usage.input` excludes cached reads, which are in `agent_usage.cacheRead`. The CLI estimates inference cost from recorded usage. Check the provider dashboard for charges from interrupted calls. Use `--provider vllm` (the default) to run Qwen on Modal.
 
-The agent's `kubectl` wrapper retries empty, non-streaming log reads twice on a container log retrieval error. For `kubectl run` probes using `curlimages/curl` with no tag, `latest`, or `8.5.0`, it selects a preloaded, digest-pinned 8.5.0 image with pull policy `Never`. An explicit pull policy takes precedence. Attached probes using the image entrypoint wait one second for attachment before starting curl.
+The kubelet retains up to three terminated containers per container name so previous logs remain available during a crash loop. The agent's `kubectl` wrapper retries failed, non-streaming log retrieval twice, including when kubelet sends a retrieval error as the log body. For `kubectl run` probes using `curlimages/curl` with no tag, `latest`, or `8.5.0`, it selects a preloaded, digest-pinned 8.5.0 image with pull policy `Never`. An explicit pull policy takes precedence. Attached probes using this image or `busybox:1.36` wait one second for attachment before running the command.
 
 ### Scoring
 

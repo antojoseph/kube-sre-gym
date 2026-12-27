@@ -1,6 +1,7 @@
 #!/usr/local/bin/python3 -I
 """Agent-only kubectl front end for local diagnostic pods and bounded log retries."""
 import os
+import re
 import subprocess
 import sys
 import time
@@ -35,15 +36,25 @@ def probe_args(args):
             image = flags[i]
         else:
             continue
-        if image.removeprefix("docker.io/") not in ("curlimages/curl", "curlimages/curl:latest", CURL):
+        image = image.removeprefix("docker.io/")
+        if image in ("curlimages/curl", "curlimages/curl:latest", CURL):
+            flags[i] = ("--image=" if flag.startswith("--image=") else "") + CURL
+            flags.append("--image-pull-policy=Never")
+            entrypoint = ["/entrypoint.sh"]
+        elif image in ("busybox:1.36", "library/busybox:1.36"):
+            entrypoint = []
+        else:
             return args
-        flags[i] = ("--image=" if flag.startswith("--image=") else "") + CURL
-        flags.append("--image-pull-policy=Never")
-        # A short HTTP request can finish before kubectl attaches. Let it attach first,
-        # then run the image's original entrypoint once with the original argument vector.
-        if command and any(a in flags for a in ("-i", "--stdin", "--attach", "--attach=true")) and not any(
-                a.startswith("--command") for a in flags):
-            return flags + ["--command", "--", "sh", "-c", 'sleep 1; exec /entrypoint.sh "$@"', "probe", *command]
+        # Short probes can finish before kubectl attaches. Preserve arguments and
+        # entrypoint, including an explicit --command override. Never replay a probe.
+        if command and any(a in flags for a in ("-i", "--stdin", "--attach", "--attach=true")):
+            if "--command" in flags or "--command=true" in flags:
+                entrypoint = []
+            elif "--command=false" not in flags:
+                flags.append("--command")
+            else:
+                return flags + args[end:]
+            return flags + ["--", "sh", "-c", 'sleep 1; exec "$@"', "probe", *entrypoint, *command]
         return flags + args[end:]
     return args
 
@@ -51,8 +62,16 @@ def probe_args(args):
 def read_logs(args):
     for attempt in range(3):
         result = subprocess.run([KUBECTL, *args], capture_output=True)
-        if (not result.returncode or result.stdout or attempt == 2
-                or b"unable to retrieve container logs" not in result.stderr.lower()):
+        # Kubelet can stream this error as the entire log body with HTTP 200.
+        body_error = re.fullmatch(rb"unable to retrieve container logs for containerd://[0-9a-f]+", result.stdout.strip())
+        empty_error = result.returncode and not result.stdout and b"unable to retrieve container logs" in result.stderr.lower()
+        if not (body_error or empty_error):
+            return result
+        if attempt == 2:
+            if body_error:
+                result.returncode = 1
+                result.stderr += result.stdout + b"\n"
+                result.stdout = b""
             return result
         time.sleep(0.25 * (attempt + 1))
 
