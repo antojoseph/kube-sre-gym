@@ -212,7 +212,9 @@ modal run modal_eval/app.py --stage run --seeds 10     # pi with Qwen3.5-9B on t
 
 ### Inkling 2 Small on Tinker
 
-To test the hosted base model, accept the [Tinker Serving Addendum](https://tinker-docs.thinkingmachines.ai/tinker/serving/quickstart/) and export your personal key as `TM` or `TINKER_API_KEY` in the shell running Modal. If both are set, `TM` takes precedence. Keep the same `anthropic-secret` for grading.
+This baseline uses [Thinking Machines’ post-trained Inkling 2 Small](https://thinkingmachines.ai/news/inkling-2-small/) without a Kube SRE Gym adapter. Pi supplies the tools and runs the commands that Inkling requests.
+
+To test it, accept the [Tinker Serving Addendum](https://tinker-docs.thinkingmachines.ai/tinker/serving/quickstart/) and export your personal key as `TM` or `TINKER_API_KEY` in the shell running Modal. If both are set, `TM` takes precedence. Keep the same `anthropic-secret` for grading.
 
 ```bash
 modal run modal_eval/app.py --stage run --provider tinker --split test --seeds 1

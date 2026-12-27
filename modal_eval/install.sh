@@ -8,7 +8,8 @@ case "$(uname -m)" in
   aarch64) arch=arm64 binary=k3s-arm64 node=arm64 ;;
 esac
 apt-get update -q
-apt-get install -qy --no-install-recommends ca-certificates curl git iptables kmod mount procps skopeo umoci xz-utils
+apt-get install -qy --no-install-recommends ca-certificates curl git iptables jq kmod mount procps skopeo umoci wget xz-utils
+echo '{"ok":true}' | jq -e .ok >/dev/null
 
 cd "$(mktemp -d)"
 release="https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}"
@@ -27,6 +28,27 @@ done
 pip install -q --no-compile --target packages --python-version 3.11 --platform "manylinux2014_$(uname -m)" --only-binary=:all: \
   psycopg2-binary==2.9.11 redis==5.3.1
 skopeo copy -q docker://docker.io/library/python:3.11-slim oci:python:apps
+# kubectl exec runs probes in the app image, independently of the VM's tools.
+umoci unpack --rootless --image python:apps app-bundle
+root=app-bundle/rootfs
+# Borrow the builder's DNS only while installing packages.
+if [ -e "$root/etc/resolv.conf" ]; then mv "$root/etc/resolv.conf" original-resolv.conf; fi
+cp /etc/resolv.conf "$root/etc/resolv.conf"
+chroot "$root" sh -ec '
+  apt-get update -q
+  apt-get -o Dpkg::Use-Pty=0 install -qy --no-install-recommends wget curl jq
+  apt-get clean
+  rm -r /var/lib/apt/lists/*
+  wget --version >/dev/null
+  curl --version >/dev/null
+  jq --version
+'
+rm "$root/etc/resolv.conf"
+if [ -e original-resolv.conf ]; then mv original-resolv.conf "$root/etc/resolv.conf"; fi
+# Without a mounted /dev, shell redirection can leave an ordinary file here.
+if [ -f "$root/dev/null" ]; then rm "$root/dev/null"; fi
+umoci repack --image python:apps app-bundle
+rm -r app-bundle
 umoci insert --image python:apps packages /usr/local/lib/python3.11/site-packages
 skopeo copy -q oci:python:apps "docker-archive:$images/python.tar:docker.io/library/python:3.11-slim" \
   --additional-tag docker.io/library/python:3.11-slim-bookworm
