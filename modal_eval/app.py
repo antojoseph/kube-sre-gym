@@ -1,19 +1,21 @@
 """Measure how often the pi coding agent, driving a given model, repairs the incidents in incidents/. Runs on Modal.
 
   modal run modal_eval/app.py --stage check   # CPU only: apply the known fix to every incident; Claude must agree
-  modal run modal_eval/app.py --stage run     # one GPU serves the model, pi uses it, and Claude judges each attempt
+  modal run modal_eval/app.py --stage run     # Qwen on a Modal GPU, with Claude judging each attempt
+  modal run modal_eval/app.py --stage run --provider tinker --seeds 1  # hosted Inkling 2 Small, TM in the local shell
 
 --split train|test and --seeds N choose the incidents: N different ones of each kind.
 
 Each incident gets a VM sandbox of its own, because k3s needs a real Linux kernel and a clock that can be changed: the
-cluster is built days in the past, so that its own start does not look like part of the fault. The model runs
-in a GPU sandbox reached with a Modal connect token, so nothing is open to the public. Everything stops when the run ends.
+cluster is built days in the past, so that its own start does not look like part of the fault.
+The agent uses a private GPU sandbox or Tinker Serving. Everything stops when the run ends.
 It needs a Modal secret called "anthropic-secret" that holds ANTHROPIC_API_KEY.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 import threading
@@ -42,6 +44,7 @@ vm_image = (
     # Not into /tmp: that would reset its permissions, and apt then cannot refresh its package lists
     .add_local_file(REPO / "modal_eval/install.sh", "/opt/install.sh", copy=True)
     .run_commands("bash /opt/install.sh && rm /opt/install.sh")
+    .pip_install("httpx==0.29.0")  # streaming client in tinker_serving.py
     .workdir("/gym")
     .add_local_dir(
         REPO, "/gym",
@@ -127,11 +130,24 @@ class ModelServer:
             self.sandbox = None
 
 
+def tinker_environment(model: str) -> dict:
+    from modal_eval.tinker_serving import INKLING
+
+    key = os.environ.get("TM") or os.environ.get("TINKER_API_KEY")
+    if not key:
+        raise SystemExit("Set TM or TINKER_API_KEY in the shell running Modal")
+    return {"AGENT_PROVIDER": "tinker", "AGENT_MODEL": model or INKLING, "AGENT_API_KEY": key}
+
+
 def run_incident(incident: str, server: ModelServer | None, environment: dict, judge_key: modal.Secret, save) -> None:
     """Run one incident, and start over if the model server was lost on the way."""
     for _ in range(5):
         model = server.environment() if server else {}
-        result = run_vm(incident, "pi" if server else "known-fix", [modal.Secret.from_dict(environment | model), judge_key])
+        params = environment | model
+        agent = "pi" if "AGENT_MODEL" in params else "known-fix"
+        result = run_vm(incident, agent, [modal.Secret.from_dict(params), judge_key])
+        if agent == "pi":
+            result.update(agent_model=params["AGENT_MODEL"], provider=params.get("AGENT_PROVIDER", "vllm"))
         if not server or not result.get("error") or server.environment() == model:
             break
         print(f"[{incident}] starting over, because the model server was lost")
@@ -193,7 +209,8 @@ def summarise(results: list[dict]) -> str:
 @app.local_entrypoint()
 def main(
     stage: str = "check",
-    agent_model: str = "Qwen/Qwen3.5-9B",
+    provider: str = "vllm",
+    agent_model: str = "",
     judge_model: str = "claude-opus-5-6",
     vms: int = 12,
     only: str = "",
@@ -202,6 +219,8 @@ def main(
 ):
     if stage not in ("check", "run") or split not in ("train", "test"):
         raise SystemExit("--stage must be check or run, --split train or test")
+    if provider not in ("vllm", "tinker"):
+        raise SystemExit("--provider must be vllm or tinker")
     if judge_model not in JUDGE_PRICES:
         raise SystemExit(f"--judge-model must be one of {', '.join(JUDGE_PRICES)}")
     sys.path.insert(0, str(REPO))
@@ -223,8 +242,14 @@ def main(
     claude = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
     claude.hydrate()  # fail now if it is missing, before anything is billed
     environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model}
-    incidents, server = only.split(",") if only else names(split, seeds), ModelServer(agent_model) if stage == "run" else None
-    if stage == "run":
+    incidents = only.split(",") if only else names(split, seeds)
+    server = None
+    if stage == "run" and provider == "tinker":
+        environment.update(tinker_environment(agent_model))
+        print(f"Tinker Serving: {environment['AGENT_MODEL']}, {len(incidents)} incidents")
+    elif stage == "run":
+        agent_model = agent_model or "Qwen/Qwen3.5-9B"
+        server = ModelServer(agent_model)
         download.remote(agent_model)  # on a cheap CPU machine, before the GPU starts billing
     started = time.time()
     try:
@@ -245,4 +270,11 @@ def main(
     used = {k: sum(r["judge_tokens"].get(k, 0) for r in results) for k in ("input", "output")}
     cost = (used["input"] * JUDGE_PRICES[judge_model][0] + used["output"] * JUDGE_PRICES[judge_model][1]) / 1e6
     print(f"Claude judge: ${cost:.2f} for {used['input']:,} input and {used['output']:,} output tokens")
+    if environment.get("AGENT_PROVIDER") == "tinker":
+        from modal_eval.tinker_serving import INKLING
+        tokens = {k: sum(r.get("agent_usage", {}).get(k, 0) for r in results) for k in ("input", "cacheRead", "output")}
+        print(f"Tinker tokens: {tokens}")
+        if environment["AGENT_MODEL"] == INKLING:
+            estimate = (tokens["input"] * .30 + tokens["cacheRead"] * .03 + tokens["output"]) / 1e6
+            print(f"Estimated Inkling 2 Small inference from recorded usage: ${estimate:.4f}")
     print(f"Transcripts: {path}")

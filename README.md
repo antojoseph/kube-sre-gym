@@ -210,6 +210,20 @@ modal run modal_eval/app.py --stage check --seeds 10   # CPU only: applies the k
 modal run modal_eval/app.py --stage run --seeds 10     # pi with Qwen3.5-9B on the same incidents
 ```
 
+### Inkling 2 Small on Tinker
+
+To test the hosted base model, accept the [Tinker Serving Addendum](https://tinker-docs.thinkingmachines.ai/tinker/serving/quickstart/) and export your personal key as `TM` or `TINKER_API_KEY` in the shell running Modal. If both are set, `TM` takes precedence. Keep the same `anthropic-secret` for grading.
+
+```bash
+modal run modal_eval/app.py --stage run --provider tinker --split test --seeds 1
+```
+
+This runs seed 0 for all 21 kinds. Use `--only test:scale_zero:0` for a single incident. Pi calls `thinkingmachines/Inkling-2-Small:peft:262144:serving` with medium reasoning effort. The VM forwards Pi's chat requests to Tinker over HTTPS and keeps the key out of the agent's shell. No model download or Modal GPU is needed. Tinker inference, Modal VMs and the Claude judge are billed separately.
+
+The JSONL includes the provider, model and Pi token counts per incident. `agent_usage.input` excludes cached reads, which are in `agent_usage.cacheRead`. The CLI estimates inference cost from recorded usage. Check the provider dashboard for charges from interrupted calls. Use `--provider vllm` (the default) to run Qwen on Modal.
+
+### Scoring
+
 An attempt is solved when both of these hold:
 
 - **The cluster works:** a program tests every app by behaviour. Any repair counts, but not removing the check, the dependency or the data, nor opening a service to the outside.

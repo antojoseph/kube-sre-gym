@@ -26,9 +26,11 @@ def make_client(monkeypatch):
             SimpleNamespace(type="text", text='{"resolved": true, "reason": "ok"}'),
         ]
         reply = SimpleNamespace(
-            content=blocks, stop_reason=stop_reason, usage=SimpleNamespace(input_tokens=10, output_tokens=5)
+            model="test-judge", content=blocks, stop_reason=stop_reason,
+            usage=SimpleNamespace(input_tokens=10, output_tokens=5),
         )
-        client.client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: sent.update(kwargs) or reply))
+        messages = SimpleNamespace(create=lambda **kwargs: sent.update(kwargs) or reply)
+        client.client = SimpleNamespace(beta=SimpleNamespace(messages=messages))
         return client, sent
 
     return make
@@ -37,6 +39,8 @@ def make_client(monkeypatch):
 def test_claude_reply_is_read_past_the_thinking_and_tokens_are_counted(make_client):
     client, sent = make_client()
     assert client.chat_json("system", "user", temperature=0.1, max_tokens=256) == {"resolved": True, "reason": "ok"}
+    assert client.answered_by == "test-judge"
+    assert sent["fallbacks"] == "default"
     assert "temperature" not in sent
     assert sent["max_tokens"] > 1024  # room to think as well as answer
     assert client.tokens == {"input": 10, "output": 5}

@@ -64,13 +64,28 @@ def run_known_fix(_task: str, commands: list[str]) -> dict:
 
 def run_pi(task: str, _known_fix: list[str]) -> dict:
     """Give pi the task and let it work until it stops by itself or hits a limit."""
+    if os.environ.get("AGENT_PROVIDER") == "tinker":
+        from modal_eval.tinker_serving import tinker_endpoint
+        with tinker_endpoint(os.environ["AGENT_API_KEY"], os.environ["AGENT_MODEL"]) as url:
+            return pi_session(task, url, "local", tinker=True)
+    return pi_session(task, os.environ["AGENT_BASE_URL"], os.environ["AGENT_API_KEY"], tinker=False)
+
+
+def pi_provider(url: str, model: str, tinker: bool) -> dict:
+    compat = {"supportsDeveloperRole": False, "supportsReasoningEffort": tinker, "supportsStore": False,
+              "maxTokensField": "max_tokens"}
+    if not tinker:
+        compat["thinkingFormat"] = "qwen-chat-template"
+    return {
+        "baseUrl": url, "api": "openai-completions", "apiKey": "$AGENT_API_KEY", "compat": compat,
+        "models": [{"id": model, "reasoning": True, "contextWindow": 262144, "maxTokens": 81920}],
+    }
+
+
+def pi_session(task: str, url: str, key: str, *, tinker: bool) -> dict:
     (HOME / ".pi/agent").mkdir(parents=True, exist_ok=True)
-    (HOME / ".pi/agent/models.json").write_text(json.dumps({"providers": {"eval": {
-        "baseUrl": os.environ["AGENT_BASE_URL"], "api": "openai-completions", "apiKey": "$AGENT_API_KEY",
-        "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False, "supportsStore": False,
-                   "maxTokensField": "max_tokens", "thinkingFormat": "qwen-chat-template"},
-        "models": [{"id": os.environ["AGENT_MODEL"], "reasoning": True, "contextWindow": 262144, "maxTokens": 81920}],
-    }}}))
+    provider = pi_provider(url, os.environ["AGENT_MODEL"], tinker)
+    (HOME / ".pi/agent/models.json").write_text(json.dumps({"providers": {"eval": provider}}))
     # Summarise older turns early enough that a full reply still fits in the model's window
     (HOME / ".pi/agent/settings.json").write_text(json.dumps({"compaction": {"reserveTokens": 40960}}))
     # pi lets a command run forever, so "kubectl logs -f" would use up the whole episode. The model can ask for longer
@@ -81,7 +96,7 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
 """)
     subprocess.run(["chown", "-R", "sre:sre", str(HOME / ".pi")], check=True)
     result = {"steps": [], "ended": "done", "turns": 0, "agent_tokens": 0, "thoughts": [], "final_message": "",
-              "lost_tool_call": False}
+              "lost_tool_call": False, "agent_usage": {"input": 0, "cacheRead": 0, "output": 0}}
 
     def stop(reason: str) -> None:
         result["ended"] = reason
@@ -90,7 +105,7 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
     pi = start_as_agent(
         ["pi", "--mode", "json", "--no-session", "--offline", "--provider", "eval", "--model", os.environ["AGENT_MODEL"],
          "--thinking", "medium", task],
-        env={"AGENT_API_KEY": os.environ["AGENT_API_KEY"]}, stderr=open("/tmp/pi-errors.log", "w"),
+        env={"AGENT_API_KEY": key}, stderr=open("/tmp/pi-errors.log", "w"),
     )
     deadline = threading.Timer(MAX_SECONDS, stop, ["time_limit"])
     deadline.start()
@@ -109,6 +124,8 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
             message = event["message"]
             failure = message.get("errorMessage", "") if message.get("stopReason") == "error" else ""
             result["agent_tokens"] += message["usage"]["output"]
+            for field in result["agent_usage"]:
+                result["agent_usage"][field] += message["usage"].get(field, 0)
             thought = "".join(p.get("thinking", "") for p in message["content"] if p["type"] == "thinking")
             text = "".join(p.get("text", "") for p in message["content"] if p["type"] == "text")
             if "</think>" in text:  # vLLM returns later reasoning as ordinary text
