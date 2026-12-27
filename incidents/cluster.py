@@ -52,6 +52,7 @@ class Cluster:
     def __init__(self, incident: Incident):
         self.incident, self.world = incident, incident.world
         self.before: dict = {}
+        self.first_health: list[str] | None = None
         self.databases: dict = {}
         self.logs_since: list[str] = []
         self.node_labels: dict = {}
@@ -259,11 +260,13 @@ class Cluster:
     def _restarts(self) -> dict:
         return {p["metadata"]["name"]: _restart_count(p) for p in self._live("pods")}
 
-    def wait_until_healthy(self, seconds: float) -> list[str]:
+    def wait_until_healthy(self, seconds: float, *, record_first: bool = False) -> list[str]:
         """Wait for several healthy checks in a row without restarts. Returns the problems left, or an empty list."""
         steady, previous, deadline = 0, None, time.time() + seconds
         while True:
             problems, restarts = self.problems(), self._restarts()
+            if record_first and previous is None:
+                self.first_health = problems.copy()
             steady = 0 if problems or (previous is not None and restarts != previous) else steady + 1
             previous = restarts
             if steady == STEADY_POLLS + 2:  # long enough for a crash loop between restarts to show
@@ -274,22 +277,15 @@ class Cluster:
 
     def result(self) -> list[str]:
         """Problems left after the agent finished. Empty means the incident was handled correctly."""
+        # Observe natural recovery only. Deleting pods or touching their owners here can finish a repair.
+        problems = self.wait_until_healthy(self.incident.fault.recovery_seconds, record_first=True)
         if self.incident.healthy:
-            problems, after = self.wait_until_healthy(self.incident.fault.recovery_seconds), self.specs()
-            # Compared only now: a container that was stopped takes a moment to restart
-            changed = sorted(k for k in self.before.keys() | after.keys() if self.before.get(k) != after.get(k)
-                             and (k in self.before or not k.startswith("Pod ")))  # a leftover test pod changed no app
-            return [f"changed although nothing was broken: {', '.join(changed)}"] * bool(changed) + problems + self._lost_data()
-        # After a correct repair a crashed container may wait up to 5 minutes for its next try: do not hold that against it
-        for pod in self._live("pods"):
-            statuses = pod["status"].get("containerStatuses", []) + pod["status"].get("initContainerStatuses", [])
-            if any((s["state"].get("waiting") or {}).get("reason", "").endswith("BackOff")
-                   or (s["state"].get("terminated") or {}).get("exitCode") for s in statuses):
-                kubectl(["delete", "pod", pod["metadata"]["name"], "-n", pod["metadata"]["namespace"], "--ignore-not-found"])
-        # Likewise a pod that a quota refused, whose next try may be 16 minutes away: any change to its owner brings it forward
-        for namespace in self.world.namespaces:
-            kubectl(["annotate", "replicasets,statefulsets", "--all", "-n", namespace, "--overwrite", f"checked-at={time.time():.0f}"])
-        return self.wait_until_healthy(self.incident.fault.recovery_seconds) or self._closed_sites() + self._lost_data()
+            after = self.specs()
+            changed = sorted(k for k in self.before.keys() | after.keys() if self.before.get(k) != after.get(k))
+            if changed:
+                problems.append(f"changed although nothing was broken: {', '.join(changed)}")
+            return problems + self._lost_data()
+        return problems or self._closed_sites() + self._lost_data()
 
     def _database_identifiers(self) -> dict:
         """The number that Postgres gives a database when it creates it. A database that was set up again has another one."""

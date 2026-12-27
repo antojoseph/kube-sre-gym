@@ -26,9 +26,25 @@ kind: KubeletConfiguration
 nodeStatusReportFrequency: 10s
 CONF
 
+# Record only the agent identity. Never collect request or response bodies.
+install -d -m 700 /var/log/sre-audit
+cat >/var/log/sre-audit/policy.yaml <<'POLICY'
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived, ResponseStarted]
+rules:
+- level: Metadata
+  users: ["system:serviceaccount:default:sre"]
+- level: None
+POLICY
+install -D -m 755 modal_eval/agent_kubectl.py /opt/agent/bin/kubectl
+
 # The controllers' own logins would expire when the clock is set right, so they share the certificate of their process
 k3s server --disable traefik,servicelb,metrics-server --flannel-backend=host-gw \
   --kube-controller-manager-arg=use-service-account-credentials=false \
+  --kube-apiserver-arg=audit-policy-file=/var/log/sre-audit/policy.yaml \
+  --kube-apiserver-arg=audit-log-path=/var/log/sre-audit/events.jsonl \
+  --kube-apiserver-arg=audit-log-mode=blocking \
   --write-kubeconfig-mode=600 > /var/log/k3s.log 2>&1 &
 
 fail() { echo "FAILED: $1"; tail -40 /var/log/k3s.log; kubectl get pods -A 2>/dev/null || true; exit 1; }

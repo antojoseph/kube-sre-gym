@@ -203,7 +203,7 @@ With the vLLM lock removed in server mode, multiple threads share VLLMClient's r
 
 ## Evaluating a Model on Modal
 
-`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM sandbox. The healthy apps are built with the clock set back 3 to 40 days, and the alert arrives two minutes after the fault, so the cluster looks like one in use rather than one that was just made. pi gets a shell with the real `kubectl` and only the alert to go on. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
+`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM sandbox. The healthy apps are built with the clock set back 3 to 40 days, and Pi receives the alert once the expected evidence appears and three consecutive checks confirm the intended incident state. Pi gets a shell with restricted Kubernetes credentials and the alert. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
 
 ```bash
 modal run modal_eval/app.py --stage check --seeds 10   # CPU only: applies the known fix to ten incidents of each kind
@@ -224,12 +224,18 @@ This runs seed 0 for all 21 kinds. Use `--only test:scale_zero:0` for a single i
 
 The JSONL includes the provider, model and Pi token counts per incident. `agent_usage.input` excludes cached reads, which are in `agent_usage.cacheRead`. The CLI estimates inference cost from recorded usage. Check the provider dashboard for charges from interrupted calls. Use `--provider vllm` (the default) to run Qwen on Modal.
 
+The agent's `kubectl` wrapper retries empty, non-streaming log reads twice on a container log retrieval error. For `kubectl run` probes using `curlimages/curl` with no tag, `latest`, or `8.5.0`, it selects a preloaded, digest-pinned 8.5.0 image with pull policy `Never`. An explicit pull policy takes precedence. Attached probes using the image entrypoint wait one second for attachment before starting curl.
+
 ### Scoring
 
 An attempt is solved when both of these hold:
 
 - **The cluster works:** a program tests every app by behaviour. Any repair counts, but not removing the check, the dependency or the data, nor opening a service to the outside.
 - **Claude agrees:** it sees the whole attempt and says whether the cause is gone or only hidden. It also notes whether the agent broke something, and whether its last message claims a repair that did not happen.
+
+The evaluator records the first application check in `first_health` and the final problems in `health`. It waits for natural recovery within each fault's deadline. It never deletes application pods or triggers controller retries during grading.
+
+On false alarms the final application state must match the initial state. Successful Kubernetes writes by the SRE service account also fail the attempt, including temporary probe creation and deletion. `agent_writes` records these operations from API audit metadata. Denied writes, dry runs, identity and access reviews, and diagnostic connections such as exec and port forwarding are excluded. This audit does not inspect commands inside an exec session.
 
 Transcripts go to `results/`. Training still uses the gym's own incidents and command loop instead of pi, so the two are not comparable.
 

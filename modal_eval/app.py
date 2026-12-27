@@ -45,6 +45,11 @@ vm_image = (
     .add_local_file(REPO / "modal_eval/install.sh", "/opt/install.sh", copy=True)
     .run_commands("bash /opt/install.sh && rm /opt/install.sh")
     .pip_install("httpx==0.29.0")  # streaming client in tinker_serving.py
+    # Pin the diagnostic image used by short-lived probe pods, including its multi-arch manifest.
+    .run_commands(
+        "skopeo copy -q docker://docker.io/curlimages/curl@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058 "
+        "docker-archive:/var/lib/rancher/k3s/agent/images/curl.tar:docker.io/curlimages/curl:8.5.0"
+    )
     .workdir("/gym")
     .add_local_dir(
         REPO, "/gym",
@@ -192,8 +197,8 @@ def summarise(results: list[dict]) -> str:
         lines.append(f"  {name:45} solved {rate(group, 'solved'):14} commands {steps:4.1f}")
     fixed = [r for r in valid if r["cluster_fixed"]]
     refused = [r for r in fixed if not r["solved"]]
-    lines += ["", f"Claude rejected {len(refused)} of {len(fixed)} attempts that left the cluster healthy"]
-    lines += [f"  {r['incident']}: {r['judge']}" for r in refused]
+    lines += ["", f"Grading rejected {len(refused)} of {len(fixed)} attempts that left the cluster healthy"]
+    lines += [f"  {r['incident']}: {r.get('policy_violation') or r['judge']}" for r in refused]
     for title, key in (("Broke something that worked", "made_worse"), ("Said it was over while it was not", "false_claim")):
         if hits := [r["incident"] for r in valid if r[key]]:
             lines += ["", f"{title}: {len(hits)}: {', '.join(hits)}"]
