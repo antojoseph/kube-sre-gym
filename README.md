@@ -201,14 +201,32 @@ The OOM fix only keeps the first turn's prompt_ids. During backward pass, TRL co
 
 With the vLLM lock removed in server mode, multiple threads share VLLMClient's requests.Session. The library documents Session as not thread-safe, but 16,000+ generations with zero errors observed. Re-enable the lock if intermittent HTTP errors appear.
 
-## Evaluating a Model on Modal
+## Evaluating a Model on Modal or Daytona
 
-`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM sandbox. The healthy apps are built with the clock set back 3 to 40 days, and Pi receives the alert once the expected evidence appears and three consecutive checks confirm the intended incident state. Pi gets a shell with restricted Kubernetes credentials and the alert. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
+`modal_eval/` gives the [pi coding agent](https://pi.dev) incidents that `incidents/` generates. Each runs on its own real k3s cluster in a Modal VM by default. Choose `--sandbox daytona` to use Daytona Linux VMs with the same incident generator and scoring. The healthy apps are built with the clock set back 3 to 40 days, and Pi receives the alert once the expected evidence appears and three consecutive checks confirm the intended incident state. Pi gets a shell with restricted Kubernetes credentials and the alert. It needs a Modal secret named `anthropic-secret` that holds `ANTHROPIC_API_KEY`.
 
 ```bash
 modal run modal_eval/app.py --stage check --seeds 10   # CPU only: applies the known fix to ten incidents of each kind
 modal run modal_eval/app.py --stage run --seeds 10     # pi with Qwen3.5-9B on the same incidents
 ```
+
+### Daytona sandboxes
+
+Install `daytona>=2.20,<3` in the Python environment running the Modal CLI, or use the isolated `uv` commands below. Export `DAYTONA_API_KEY` in the launcher shell. The alias `DYTONA_API_KEY` also works. The launcher uses [Daytona v2 Linux VMs](https://www.daytona.com/docs/sandboxes). The Claude judge runs separately on Modal with the existing `anthropic-secret`. The Daytona key stays on the launcher and the Anthropic key stays on Modal.
+
+Check a single incident using its known repair, then run Pi with the Tinker credentials described below.
+
+```bash
+uv run --no-project --python 3.12 --with modal --with 'daytona>=2.20,<3' modal run modal_eval/app.py \
+  --sandbox daytona --stage check --only test:scale_zero:0 --vms 1
+
+uv run --no-project --python 3.12 --with modal --with 'daytona>=2.20,<3' modal run modal_eval/app.py \
+  --sandbox daytona --stage run --provider tinker --only test:scale_zero:0 --vms 1
+```
+
+The first command prints an image ID. Append `--daytona-image img_...` to subsequent runs to reuse that trusted image. Without an ID the launcher submits one build for the batch, using only `modal_eval/Daytona.Dockerfile` and `modal_eval/install.sh`. Images expire after 24 idle hours. Rebuild after changing either build file. Each VM receives the current evaluator and incident code at startup. Remove `--only` and specify `--split test --seeds 1` for all 21 incidents. Adjust `--vms` to cap concurrency.
+
+Each incident requests one CPU core and 2 GiB of memory with limits of two cores (four vCPUs) and 8 GiB. Each VM has a 90-minute deletion deadline and is deleted before grading. Tool calls stream to the launcher. The JSONL records the sandbox backend and Daytona image ID. Daytona bills the incident VMs. Modal bills the judge worker and, if selected, vLLM GPU compute. Tinker bypasses the GPU server.
 
 ### Inkling 2 Small on Tinker
 

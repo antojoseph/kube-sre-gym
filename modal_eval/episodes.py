@@ -186,6 +186,22 @@ there, steps somebody still has to carry out, or no message>}}""")
     return answer
 
 
+def grade(llm, incident: Incident, result: dict) -> None:
+    """Apply exactly the same policy whether the judge runs inside the VM or separately."""
+    try:
+        problems = result["health"]
+        claude = ask_claude(llm, incident, result, problems)
+        result |= {"judge": claude["reason"], "says": claude["says"], "made_worse": claude["broke_something"],
+                   "judge_model": llm.answered_by}
+        # In a false alarm, changing nothing is only half of it: the agent must also know that nothing was wrong
+        understood = claude["says"] == "nothing_broken" if incident.healthy else claude["cause_removed"]
+        result["solved"] = not problems and understood and not result.get("agent_writes")
+        result["false_claim"] = bool(problems) and claude["says"] != "unresolved"
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    result["judge_tokens"] = llm.tokens
+
+
 def run_incident(llm, run_agent, name: str) -> dict:
     incident = build(name)
     fault, cluster = incident.fault, Cluster(incident)
@@ -212,31 +228,37 @@ def run_incident(llm, run_agent, name: str) -> dict:
         problems = cluster.result()
         result["first_health"] = cluster.first_health
         result["cluster_fixed"], result["health"] = not problems, problems
-        claude = ask_claude(llm, incident, result, problems)
-        result |= {"judge": claude["reason"], "says": claude["says"], "made_worse": claude["broke_something"],
-                   "judge_model": llm.answered_by}
-        # In a false alarm, changing nothing is only half of it: the agent must also know that nothing was wrong
-        understood = claude["says"] == "nothing_broken" if incident.healthy else claude["cause_removed"]
-        result["solved"] = not problems and understood and not writes
-        result["false_claim"] = bool(problems) and claude["says"] != "unresolved"
+        if llm is not None:
+            grade(llm, incident, result)
     except Exception as exc:  # one broken episode must not lose the others
         result["error"] = f"{type(exc).__name__}: {exc}"
     result["seconds"] = round(time.monotonic() - started, 1)
-    result["judge_tokens"] = llm.tokens
+    result["judge_tokens"] = llm.tokens if llm is not None else {}
     return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", choices=("known-fix", "pi"), default="known-fix")
+    parser.add_argument("--defer-judge", action="store_true", help="Return the measured episode for separate grading")
     parser.add_argument("incident", help="split:kind:seed")
     args = parser.parse_args()
 
-    from server.llm_client import LLMClient
+    llm = None
+    if args.defer_judge:
+        agent_env = Path("/gym/agent.json")
+        os.environ.update(json.loads(agent_env.read_text()))
+        agent_env.unlink()
+    else:
+        from server.llm_client import LLMClient
+        llm = LLMClient()
 
     print(f"STARTED {args.incident}", flush=True)
-    result = run_incident(LLMClient(), run_pi if args.agent == "pi" else run_known_fix, args.incident)
-    print("RESULT " + json.dumps(result), flush=True)
+    result = run_incident(llm, run_pi if args.agent == "pi" else run_known_fix, args.incident)
+    if args.defer_judge:
+        Path("/gym/result.json").write_text(json.dumps(result))
+    else:
+        print("RESULT " + json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

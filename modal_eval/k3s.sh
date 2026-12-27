@@ -13,6 +13,14 @@ fi
 mount --make-rshared / || true
 mount -o remount,hidepid=2 /proc  # the agent should see a cluster, not the scripts that run this test
 
+# Daytona layers the VM root on overlayfs. containerd needs an ext4 backing directory
+# for its own overlays. Keep our preloaded archives in the original agent/images path.
+if [ "${SRE_SANDBOX:-}" = daytona ]; then
+  store=/var/lib/rancher/k3s/agent/containerd
+  install -d -m 700 "$store" /var/lib/containerd/kube-sre
+  mount --bind /var/lib/containerd/kube-sre "$store"
+fi
+
 echo "kernel $(uname -r), $(nproc) CPUs"
 
 # In a VM, which has a clock of its own, episodes.py sets it right again once the healthy apps run
@@ -55,6 +63,10 @@ wait_for() { for _ in $(seq "$1"); do eval "$3" >/dev/null 2>&1 && return; sleep
 wait_for 60 "the controllers got no rights" "kubectl create clusterrolebinding kube-controller-manager \
   --clusterrole=cluster-admin --user=system:kube-controller-manager"
 wait_for 120 "k3s node never became ready" "kubectl get nodes | grep -q ' Ready'"
+
+if [ "${SRE_SANDBOX:-}" = daytona ]; then
+  wait_for 30 "flannel subnet missing" "test -s /run/flannel/subnet.env"
+fi
 
 # The agent gets its own restricted login, and cannot see this repo, the admin login or the keys in our environment.
 kubectl apply -f modal_eval/agent_access.yaml >/dev/null

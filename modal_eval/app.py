@@ -1,5 +1,6 @@
-"""Measure how often the pi coding agent, driving a given model, repairs the incidents in incidents/. Runs on Modal.
+"""Measure how often the pi coding agent, driving a given model, repairs the incidents in incidents/. Runs on Modal or Daytona Linux VMs.
 
+  modal run modal_eval/app.py --stage check --sandbox daytona --only test:scale_zero:0
   modal run modal_eval/app.py --stage check   # CPU only: apply the known fix to every incident; Claude must agree
   modal run modal_eval/app.py --stage run     # Qwen on a Modal GPU, with Claude judging each attempt
   modal run modal_eval/app.py --stage run --provider tinker --seeds 1  # hosted Inkling 2 Small, TM in the local shell
@@ -23,6 +24,7 @@ import time
 import urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -73,6 +75,28 @@ def download(model: str) -> None:
 
     snapshot_download(model, ignore_patterns=["*.pth", "original/*"])
     weights.commit()
+
+
+# Keep the Anthropic credential on Modal. Daytona returns only the measured episode.
+judge_secret = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
+judge_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("anthropic")
+    .add_local_file(REPO / "server/llm_client.py", "/root/llm_client.py")
+    .add_local_dir(REPO / "incidents", "/root/incidents", ignore=["**/__pycache__"])
+    .add_local_dir(REPO / "modal_eval", "/root/modal_eval", ignore=["**/__pycache__"])
+)
+
+
+@app.function(image=judge_image, secrets=[judge_secret], timeout=900)
+def grade_daytona(result: dict, model: str) -> dict:
+    from incidents.fault import build
+    from llm_client import LLMClient
+    from modal_eval.episodes import grade
+
+    os.environ.update(LLM_BACKEND="anthropic", LLM_MODEL=model)
+    grade(LLMClient(), build(result["incident"]), result)
+    return result
 
 
 def start_model(model: str) -> modal.Sandbox:
@@ -144,13 +168,24 @@ def tinker_environment(model: str) -> dict:
     return {"AGENT_PROVIDER": "tinker", "AGENT_MODEL": model or INKLING, "AGENT_API_KEY": key}
 
 
-def run_incident(incident: str, server: ModelServer | None, environment: dict, judge_key: modal.Secret, save) -> None:
+def run_incident(incident: str, server: ModelServer | None, environment: dict, judge_key: modal.Secret, save,
+                 daytona_vm=None) -> None:
     """Run one incident, and start over if the model server was lost on the way."""
     for _ in range(5):
         model = server.environment() if server else {}
         params = environment | model
         agent = "pi" if "AGENT_MODEL" in params else "known-fix"
-        result = run_vm(incident, agent, [modal.Secret.from_dict(params), judge_key])
+        if daytona_vm is None:
+            result = run_vm(incident, agent, [modal.Secret.from_dict(params), judge_key])
+        else:
+            result = daytona_vm(incident, agent, params)
+            if not result.get("error"):
+                started = time.monotonic()
+                try:
+                    result = grade_daytona.remote(result, params["LLM_MODEL"])
+                except Exception as exc:
+                    result["error"] = f"Grading failed: {exc}"
+                result["seconds"] = round(result["seconds"] + time.monotonic() - started, 1)
         if agent == "pi":
             result.update(agent_model=params["AGENT_MODEL"], provider=params.get("AGENT_PROVIDER", "vllm"))
         if not server or not result.get("error") or server.environment() == model:
@@ -221,7 +256,15 @@ def main(
     only: str = "",
     split: str = "test",
     seeds: int = 3,
+    sandbox: str = "modal",
+    daytona_image: str = "",
 ):
+    if sandbox not in ("modal", "daytona"):
+        raise SystemExit("--sandbox must be modal or daytona")
+    if daytona_image and sandbox != "daytona":
+        raise SystemExit("--daytona-image requires --sandbox daytona")
+    if vms < 1 or seeds < 1:
+        raise SystemExit("--vms and --seeds must be positive")
     if stage not in ("check", "run") or split not in ("train", "test"):
         raise SystemExit("--stage must be check or run, --split train or test")
     if provider not in ("vllm", "tinker"):
@@ -238,13 +281,16 @@ def main(
     results = []
 
     def save(result: dict) -> None:
+        result["sandbox"] = sandbox
+        if sandbox == "daytona":
+            result["daytona_image"] = image_id
         results.append(result)
         with path.open("a") as file:
             file.write(json.dumps(result) + "\n")
         outcome = "solved" if result["solved"] else "broken" if result.get("error") else "not solved"
         print(f"{result['incident']}: {outcome} after {len(result['steps'])} commands, {result['seconds']:.0f}s")
 
-    claude = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
+    claude = judge_secret
     claude.hydrate()  # fail now if it is missing, before anything is billed
     environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model}
     incidents = only.split(",") if only else names(split, seeds)
@@ -252,26 +298,39 @@ def main(
     if stage == "run" and provider == "tinker":
         environment.update(tinker_environment(agent_model))
         print(f"Tinker Serving: {environment['AGENT_MODEL']}, {len(incidents)} incidents")
-    elif stage == "run":
-        agent_model = agent_model or "Qwen/Qwen3.5-9B"
-        server = ModelServer(agent_model)
-        download.remote(agent_model)  # on a cheap CPU machine, before the GPU starts billing
-    started = time.time()
-    try:
+    with ExitStack() as resources:
+        daytona_vm = None
+        if sandbox == "daytona":
+            from modal_eval import daytona_backend
+
+            api = daytona_backend.client()
+            resources.callback(api.close)
+            image_id = daytona_backend.prepare_image(api, daytona_image)
+
+            def daytona_vm(incident, agent, params):
+                age = random.Random(incident).randint(3, 40)
+                return daytona_backend.run_vm(api, image_id, incident, agent, params, age, VM_MINUTES)
+
+        if stage == "run" and provider == "vllm":
+            agent_model = agent_model or "Qwen/Qwen3.5-9B"
+            server = ModelServer(agent_model)
+            resources.callback(server.stop)
+            download.remote(agent_model)  # on a cheap CPU machine, before the GPU starts billing
+        started = time.time()
         if server:
             server.environment()  # fail now if it does not start
         with ThreadPoolExecutor(vms) as pool:
-            futures = [pool.submit(run_incident, i, server, environment, claude, save) for i in incidents]
-        for future in futures:
+            futures = [pool.submit(run_incident, i, server, environment, claude, save, daytona_vm) for i in incidents]
+        for incident, future in zip(incidents, futures):
             if error := future.exception():
-                print(f"A cluster failed: {error!r}")
-    finally:
-        if server:
-            server.stop()
+                print(f"A cluster failed: {incident}: {error!r}")
     hours = (time.time() - started) / 3600
     most = hours * vms * (4 * CORE_PRICE + 8 * GIB_PRICE) + (GPU_PRICE * hours if server else 0)
     print("\n" + (summarise(results) if results else "No episode finished"))
-    print(f"\nTook {hours * 60:.0f} min, at most ${most:.2f} on Modal (its dashboard has the exact cost)")
+    if sandbox == "daytona":
+        print(f"\nTook {hours * 60:.1f} min. See Daytona for VM charges and Modal for judge and GPU compute.")
+    else:
+        print(f"\nTook {hours * 60:.0f} min, at most ${most:.2f} on Modal (its dashboard has the exact cost)")
     used = {k: sum(r["judge_tokens"].get(k, 0) for r in results) for k in ("input", "output")}
     cost = (used["input"] * JUDGE_PRICES[judge_model][0] + used["output"] * JUDGE_PRICES[judge_model][1]) / 1e6
     print(f"Claude judge: ${cost:.2f} for {used['input']:,} input and {used['output']:,} output tokens")
@@ -282,4 +341,7 @@ def main(
         if environment["AGENT_MODEL"] == INKLING:
             estimate = (tokens["input"] * .30 + tokens["cacheRead"] * .03 + tokens["output"]) / 1e6
             print(f"Estimated Inkling 2 Small inference from recorded usage: ${estimate:.4f}")
-    print(f"Transcripts: {path}")
+    if results:
+        print(f"Transcripts: {path}")
+    if len(results) != len(incidents) or any(r.get("error") for r in results):
+        raise SystemExit("Incomplete evaluation. See the incident errors above.")
