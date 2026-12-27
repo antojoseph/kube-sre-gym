@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import random
 import sys
+import threading
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -88,24 +89,69 @@ def connection(sandbox: modal.Sandbox, port: int) -> tuple[str, str]:
     return f"{credentials.url.rstrip('/')}/v1", credentials.token
 
 
-def run_vm(incident: str, agent: str, secrets: list[modal.Secret], save) -> None:
-    """Run one incident on a cluster of its own and pass the result to save()."""
+class ModelServer:
+    """Serves the model on a GPU. Modal may take a GPU machine back at any time, so a lost server is replaced."""
+
+    def __init__(self, model: str):
+        self.model, self.sandbox, self.lock = model, None, threading.Lock()
+
+    def environment(self) -> dict:
+        """What an attempt needs to reach the model. Starts a server if there is none that answers."""
+        with self.lock:
+            if not self._answers():
+                self.stop()
+                started = time.time()
+                sandbox = self.sandbox = start_model(self.model)
+                try:
+                    sandbox.wait_until_ready(timeout=20 * 60)
+                except Exception:
+                    self.stop()
+                    print(sandbox.stderr.read()[-3000:])
+                    raise
+                print(f"Model ready after {time.time() - started:.0f}s")
+                self.address = connection(self.sandbox, AGENT_PORT)
+            return {"AGENT_MODEL": self.model, "AGENT_BASE_URL": self.address[0], "AGENT_API_KEY": self.address[1]}
+
+    def _answers(self) -> bool:
+        for _ in range(3 if self.sandbox else 0):
+            try:
+                connection(self.sandbox, AGENT_PORT)
+                return True
+            except Exception:  # whatever it is, a server that cannot be reached three times is of no use
+                time.sleep(5)
+        return False
+
+    def stop(self) -> None:
+        if self.sandbox:
+            self.sandbox.terminate()
+            self.sandbox = None
+
+
+def run_incident(incident: str, server: ModelServer | None, environment: dict, judge_key: modal.Secret, save) -> None:
+    """Run one incident, and start over if the model server was lost on the way."""
+    for _ in range(5):
+        model = server.environment() if server else {}
+        result = run_vm(incident, "pi" if server else "known-fix", [modal.Secret.from_dict(environment | model), judge_key])
+        if not server or not result.get("error") or server.environment() == model:
+            break
+        print(f"[{incident}] starting over, because the model server was lost")
+    save(result)
+
+
+def run_vm(incident: str, agent: str, secrets: list[modal.Secret]) -> dict:
+    """Run one incident on a cluster of its own."""
     age = {"CLUSTER_AGE_DAYS": str(random.Random(incident).randint(3, 40))}
     sandbox = modal.Sandbox.create(
         "bash", "modal_eval/k3s.sh", "python", "modal_eval/episodes.py", "--agent", agent, incident,
         app=app, image=vm_image, runtime="vm", cpu=(1, 4), memory=(2048, 8192), timeout=VM_MINUTES * 60,
         secrets=[*secrets, modal.Secret.from_dict(age)],
     )
-    finished = False
     try:
         for line in sandbox.stdout:
             if line.startswith("RESULT "):
-                finished = True
-                save(json.loads(line[len("RESULT "):]))
-            else:
-                print(f"[{incident}] {line.rstrip()}")
-        if not finished:
-            print(f"[{incident}] stopped early: {sandbox.stderr.read()[-3000:]}")
+                return json.loads(line[len("RESULT "):])
+            print(f"[{incident}] {line.rstrip()}")
+        raise RuntimeError(f"{incident} stopped early: {sandbox.stderr.read()[-3000:]}")
     finally:
         sandbox.terminate()
 
@@ -177,31 +223,21 @@ def main(
     claude = modal.Secret.from_name("anthropic-secret", required_keys=["ANTHROPIC_API_KEY"])
     claude.hydrate()  # fail now if it is missing, before anything is billed
     environment = {"LLM_BACKEND": "anthropic", "LLM_MODEL": judge_model}
-    incidents, server = only.split(",") if only else names(split, seeds), None
+    incidents, server = only.split(",") if only else names(split, seeds), ModelServer(agent_model) if stage == "run" else None
     if stage == "run":
         download.remote(agent_model)  # on a cheap CPU machine, before the GPU starts billing
     started = time.time()
     try:
-        if stage == "run":
-            server = start_model(agent_model)
-            try:
-                server.wait_until_ready(timeout=20 * 60)
-            except Exception:
-                server.terminate()
-                print(server.stderr.read()[-3000:])
-                raise
-            print(f"Model ready after {time.time() - started:.0f}s")
-            agent_url, agent_token = connection(server, AGENT_PORT)
-            environment |= {"AGENT_MODEL": agent_model, "AGENT_BASE_URL": agent_url, "AGENT_API_KEY": agent_token}
-        secrets = [modal.Secret.from_dict(environment), claude]
+        if server:
+            server.environment()  # fail now if it does not start
         with ThreadPoolExecutor(vms) as pool:
-            futures = [pool.submit(run_vm, i, "pi" if stage == "run" else "known-fix", secrets, save) for i in incidents]
+            futures = [pool.submit(run_incident, i, server, environment, claude, save) for i in incidents]
         for future in futures:
             if error := future.exception():
                 print(f"A cluster failed: {error!r}")
     finally:
         if server:
-            server.terminate()
+            server.stop()
     hours = (time.time() - started) / 3600
     most = hours * vms * (4 * CORE_PRICE + 8 * GIB_PRICE) + (GPU_PRICE * hours if server else 0)
     print("\n" + (summarise(results) if results else "No episode finished"))

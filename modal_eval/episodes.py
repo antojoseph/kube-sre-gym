@@ -48,6 +48,10 @@ def let_time_pass(cluster: Cluster, days: str) -> None:
     """Turn the clock, which k3s.sh set back, to the present. In a cluster that is as new as the fault, the events of its
     own start look like part of the fault."""
     subprocess.run(["date", "-s", f"+{days} days"], check=True, stdout=subprocess.DEVNULL)
+    # The apps write a line every few seconds. As in any old pod, only the newest part of their logs is left
+    for app in (a for a in cluster.world.apps if a.role in ("edge", "api", "worker")):
+        for log in Path("/var/log/pods").glob(f"{app.namespace}_{app.name}-*/{app.name}/*.log"):
+            os.truncate(log, 0)
     if problems := cluster.wait_until_healthy(120):
         raise RuntimeError(f"the apps did not survive the change of the clock: {problems[:4]}")
     kubectl("delete events --all -A")  # Kubernetes keeps them for an hour
@@ -112,7 +116,7 @@ def run_pi(task: str, _known_fix: list[str]) -> dict:
                 thought += more
             result["thoughts"].append(thought)
             result["final_message"] = text.strip()
-            print(json.dumps({"thought": thought, "text": text.strip()}), flush=True)
+            print(json.dumps({"thought": thought, "text": text.strip(), "tokens": message["usage"]["output"]}), flush=True)
             result["lost_tool_call"] = "<function=" in thought + text and message.get("stopReason") != "toolUse"
         elif kind == "turn_end":
             result["turns"] += 1
@@ -178,7 +182,8 @@ def run_incident(llm, run_agent, name: str) -> dict:
         problems = cluster.result()
         result["cluster_fixed"], result["health"] = not problems, problems
         claude = ask_claude(llm, incident, result, problems)
-        result |= {"judge": claude["reason"], "says": claude["says"], "made_worse": claude["broke_something"]}
+        result |= {"judge": claude["reason"], "says": claude["says"], "made_worse": claude["broke_something"],
+                   "judge_model": llm.answered_by}
         # In a false alarm, changing nothing is only half of it: the agent must also know that nothing was wrong
         understood = claude["says"] == "nothing_broken" if incident.healthy else claude["cause_removed"]
         result["solved"] = not problems and understood

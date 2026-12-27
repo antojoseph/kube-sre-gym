@@ -4,10 +4,9 @@ import json
 
 from ..cluster import kubectl
 from ..fault import Fault, kind, releases
-from ..world import SERVER
 
 # Reads the settings the way the app does, from inside its pod, and says which ones it read
-READ_SETTINGS = SERVER.split('if __name__ == "__main__"')[0] + "check_settings()\nprint('read', env['SETTINGS_CONFIGMAP'])"
+READ_SETTINGS = "import sys; sys.path.insert(0, '/app'); import server; server.check_settings(); print('read', server.env['SETTINGS_CONFIGMAP'])"
 
 
 @kind("missing_permission", held_out=True)

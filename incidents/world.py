@@ -7,7 +7,8 @@ import random
 from dataclasses import dataclass, field
 from pathlib import Path
 
-PYTHON, POSTGRES, REDIS, BUSYBOX = "python:3.11-slim", "postgres:15", "redis:7", "busybox:1.36"  # all preloaded
+# All preloaded. install.sh adds psycopg2 and redis, which server.py needs, to the Python image
+PYTHON, POSTGRES, REDIS, BUSYBOX = "python:3.11-slim", "postgres:15", "redis:7", "busybox:1.36"
 # Otherwise the agent could start a pod that mounts the node's disk, and read this repo or the admin login
 NO_HOST_ACCESS = {"pod-security.kubernetes.io/enforce": "baseline"}
 SERVER = Path(__file__).with_name("server.py").read_text()
@@ -135,7 +136,7 @@ def _system(rng: random.Random, domain: str, world: World, full: bool, storage: 
     ns = domain
     apps = {role: App(role, f"{domain}-{rng.choice(ROLE_NAMES[role])}", ns)
             for role in (("edge", "api", "worker", "cache", "db") if full else ("edge", "api"))}
-    apps["edge"].port, apps["api"].port = rng.sample([8000, 8080, 8081, 8443, 9000, 9090, 3000, 5000], 2)
+    apps["edge"].port, apps["api"].port = rng.sample([8000, 8080, 8081, 8090, 9000, 9090, 3000, 5000], 2)
     if full:
         apps["cache"].port, apps["db"].port, apps["db"].kind = 6379, 5432, "StatefulSet"
     user, password = f"{domain}_app", "".join(rng.choices("abcdefghjkmnpqrstuvwxyz23456789", k=16))
@@ -174,7 +175,7 @@ def _system(rng: random.Random, domain: str, world: World, full: bool, storage: 
         if role == "worker" and storage:
             world.objects[-1]["spec"]["strategy"] = {"type": "Recreate"}
 
-    upstream = [{"name": "UPSTREAMS", "value": f"http://{apps['api'].name}/={apps['api'].name}"}]
+    upstream = [{"name": "UPSTREAM_URL", "value": f"http://{apps['api'].name}/"}]
     if not full:
         python_app("api", 1, [])
         python_app("edge", 1, upstream)
@@ -202,7 +203,7 @@ def _system(rng: random.Random, domain: str, world: World, full: bool, storage: 
         _workload(apps["db"], 1, {"containers": [{
             "name": "postgres", "image": POSTGRES, "ports": [{"containerPort": 5432}],
             "volumeMounts": [{"name": "data", "mountPath": "/var/lib/postgresql/data"}],
-            "env": [{"name": "POSTGRES_USER", "value": user}, {"name": "POSTGRES_HOST_AUTH_METHOD", "value": "password"},
+            "env": [{"name": "POSTGRES_USER", "value": user},
                     {"name": "POSTGRES_PASSWORD", "valueFrom": {"secretKeyRef": {"name": secret, "key": "password"}}}],
             "resources": {"requests": {"cpu": "20m", "memory": "64Mi"}, "limits": {"memory": "256Mi"}},
             "readinessProbe": {"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", user]}, "periodSeconds": 2}}]}, rng),
@@ -213,7 +214,7 @@ def _system(rng: random.Random, domain: str, world: World, full: bool, storage: 
     ]
     python_app("worker", 1, database + [{"name": "SETTINGS_CONFIGMAP", "value": settings}],
                serviceAccountName=account, initContainers=[wait])
-    python_app("api", 2, database + [{"name": "CACHE_ADDR", "value": f"{apps['cache'].name}:6379"}], initContainers=[copy.deepcopy(wait)])
+    python_app("api", 2, database + [{"name": "CACHE_URL", "value": f"redis://{apps['cache'].name}:6379"}], initContainers=[copy.deepcopy(wait)])
     python_app("edge", 2, upstream)
     world.apps += apps.values()
 

@@ -12,8 +12,9 @@ from ..cluster import kubectl
 from ..fault import Fault, kind, releases
 from ..world import PYTHON, REDIS, ROLE_NAMES, container
 
-PORTS = [3000, 5000, 8000, 8080, 8081, 8443, 9000, 9090]
-DEPENDENCIES = ("UPSTREAMS", "DB_HOST", "CACHE_ADDR", "SETTINGS_CONFIGMAP")
+PORTS = [3000, 5000, 8000, 8080, 8081, 8090, 9000, 9090]
+DEPENDENCIES = ("UPSTREAM_URL", "DB_HOST", "CACHE_URL", "SETTINGS_CONFIGMAP")
+WHO_ANSWERS = "import json, os, urllib.request as r; print(json.load(r.urlopen(os.environ['UPSTREAM_URL'], timeout=6))['app'])"
 
 
 def patch(world, app, **fields) -> str:
@@ -74,8 +75,10 @@ def does_its_job(app):
             values = kubectl(f"exec {where} -- printenv {' '.join(wanted)}", check=False).split()
             if len(values) != len(wanted):
                 return f"{app.name} is not running with {', '.join(wanted)}"
-            if app.role == "edge" and not re.search(rf"://[^/=]+/?={world.app('api').name}(,|$)", values[0]):
-                return f"{app.name} no longer checks its upstream"
+            if app.role == "edge":
+                api = world.app("api").name
+                if kubectl(["exec", *where.split(), "--", "python", "-c", WHO_ANSWERS], check=False).strip() != api:
+                    return f"{app.name} gets no answer from {api}"
         if app.role == "worker" and "processed batch" not in kubectl(f"logs {where} --since=20s", check=False):
             return f"{app.name} processes nothing"
         for name in ("livenessProbe", "readinessProbe"):
@@ -183,19 +186,20 @@ def _wrong_settings(world, rng, app) -> tuple[str, str, list[str], str]:
     settings = {
         "DB_HOST": (db, [f"{db}.{other}", another_name("db"), f"{db}-primary", "localhost", cache], f"{app.name}: (ERROR|FATAL) database: "),
         "DB_PORT": ("5432", ["5433", "6432", "3306", "5342"], f"{app.name}: (ERROR|FATAL) database: "),
-        "CACHE_ADDR": (f"{cache}:6379", [f"{cache}:{rng.choice([6380, 6739, 6378])}", f"{another_name('cache')}:6379",
-                                         f"{cache}.{other}:6379", cache, f"redis://{cache}:6379"], f"{app.name}: ERROR cache: "),
-        "UPSTREAMS": (f"http://{api}/={api}", [f"{url}/={api}" for url in (
+        "CACHE_URL": (f"redis://{cache}:6379", [
+            f"redis://{cache}:{rng.choice([6380, 6739, 6378])}", f"redis://{another_name('cache')}:6379", f"redis://{cache}.{other}:6379",
+            f"{cache}:6379", f"rediss://{cache}:6379"], f"{app.name}: ERROR cache: "),
+        "UPSTREAM_URL": (f"http://{api}/", [f"{url}/" for url in (
             f"http://{api}:{world.app('api').port}", f"http://{api}.{other}", f"http://{another_name('api')}",
             f"http://{api}:{rng.choice([81, 8888])}", f"https://{api}")], ""),
         "PORT": (str(app.port), [str(p) for p in PORTS if p != app.port], ""),
     }
-    used = {"edge": ["UPSTREAMS", "UPSTREAMS", "PORT"], "api": ["DB_HOST", "DB_PORT", "CACHE_ADDR", "PORT"], "worker": ["DB_HOST", "DB_PORT"]}
+    used = {"edge": ["UPSTREAM_URL", "UPSTREAM_URL", "PORT"], "api": ["DB_HOST", "DB_PORT", "CACHE_URL", "PORT"], "worker": ["DB_HOST", "DB_PORT"]}
     name = rng.choice(used[app.role])
     right, wrong, evidence = settings[name]
     wrong = rng.sample(wrong, 2)
-    if name == "UPSTREAMS":
-        evidence = "|".join(f"upstream {re.escape(w.split('=')[0])}: " for w in wrong)
+    if name == "UPSTREAM_URL":
+        evidence = "|".join(f"upstream {re.escape(w)}: " for w in wrong)
     if name == "PORT":
         evidence = f"{app.name}: listening on port ({'|'.join(wrong)})"
     return name, right, wrong, evidence

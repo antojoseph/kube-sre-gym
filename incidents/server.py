@@ -1,5 +1,7 @@
 """Answers on a port, or processes batches when it has none. Reports an error when something it depends on does not work."""
-import http.server, json, os, signal, socket, ssl, struct, sys, time, urllib.error, urllib.request
+import http.server, json, os, signal, ssl, sys, time, urllib.error, urllib.request
+
+import psycopg2, redis
 
 env, NAME = os.environ, os.environ["APP_NAME"]
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
@@ -9,65 +11,13 @@ def log(message):
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {NAME}: {message}", flush=True)
 
 
-def log_in(connection, user, password):
-    """Log in to Postgres, using just the wire protocol. Returns why that failed, or None."""
-    def send(kind, body):
-        connection.sendall(kind + struct.pack("!I", len(body) + 4) + body)
-
-    replies = connection.makefile("rb")
-    send(b"", struct.pack("!I", 196608) + f"user\0{user}\0database\0{user}\0\0".encode())
-    while head := replies.read(5):
-        kind, size = struct.unpack("!cI", head)
-        body = replies.read(size - 4)
-        if kind == b"Z":  # ready for queries
-            return None
-        if kind == b"E":
-            fields = {f[:1]: f[1:].decode() for f in body.split(b"\0")}
-            return f"{fields[b'S']}:  {fields[b'M']}"
-        if kind == b"R" and (method := struct.unpack("!I", body[:4])[0]) == 3:
-            send(b"p", password.encode() + b"\0")
-        elif kind == b"R" and method != 0:
-            return f"authentication method {method} not supported"
-    return "server closed the connection unexpectedly"
-
-
 def check_database():
-    """Errors read like those of libpq."""
-    host, port = env["DB_HOST"], int(env.get("DB_PORT", 5432))
-    try:
-        address = socket.gethostbyname(host)
-    except socket.gaierror as error:
-        raise RuntimeError(f'could not translate host name "{host}" to address: {error.strerror}')
-    try:
-        with socket.create_connection((address, port), 2) as connection:
-            failure = log_in(connection, env["DB_USER"], env["DB_PASSWORD"])
-    except TimeoutError:
-        failure = "timeout expired"
-    except OSError as error:
-        failure = error.strerror
-    if failure:
-        server = f'"{host}"' if host == address else f'"{host}" ({address})'
-        raise RuntimeError(f"connection to server at {server}, port {port} failed: {failure}")
+    psycopg2.connect(host=env["DB_HOST"], port=env.get("DB_PORT", 5432), user=env["DB_USER"], password=env["DB_PASSWORD"],
+                     connect_timeout=2).close()
 
 
 def check_cache():
-    """Errors read like those of redis-py."""
-    address = env["CACHE_ADDR"]
-    if address.count(":") != 1:
-        raise RuntimeError(f"address {address}: {'too many colons' if ':' in address else 'missing port'} in address")
-    host, port = address.split(":")
-    step = "connecting to server"
-    try:
-        with socket.create_connection((host, int(port)), 2) as connection:
-            step = f"reading from {address}"
-            connection.sendall(b"PING\r\n")
-            reply = connection.recv(1024).decode().strip()
-    except TimeoutError:
-        raise RuntimeError(f"Timeout {step}")
-    except OSError as error:
-        raise RuntimeError(f"Error {error.errno} connecting to {address}. {error.strerror}.")
-    if reply != "+PONG":
-        raise RuntimeError(reply.lstrip("-") or "Connection closed by server.")
+    redis.from_url(env["CACHE_URL"], socket_timeout=2, socket_connect_timeout=2).ping()
 
 
 def check_settings():
@@ -82,44 +32,54 @@ def check_settings():
         raise RuntimeError(json.loads(error.read())["message"])
 
 
-def check_upstream(address):
-    """An upstream is address=name; the name catches a service that reaches the wrong app."""
-    url, _, expected = address.partition("=")
+def check_upstream():
     try:
-        answer = json.loads(urllib.request.urlopen(url, timeout=4).read())
+        urllib.request.urlopen(env["UPSTREAM_URL"], timeout=4).close()
     except urllib.error.HTTPError as error:
-        raise RuntimeError(f"{error}: {json.loads(error.read()).get('error')}")
-    if answer["app"] != expected:
-        raise RuntimeError(f"{url} was answered by {answer['app']}, expected {expected}")
+        raise RuntimeError(f"{error}: {json.loads(error.read())['error']}")
+
+
+def check_storage():
+    with open(os.path.join(env["DATA_DIR"], "heartbeat"), "w") as file:
+        file.write(str(time.time()))
+
+
+CHECKS = {"UPSTREAM_URL": check_upstream, "DB_HOST": check_database, "CACHE_URL": check_cache,
+          "SETTINGS_CONFIGMAP": check_settings, "DATA_DIR": check_storage}
 
 
 def problems():
-    checks = [(f"upstream {a.split('=')[0]}", lambda a=a: check_upstream(a)) for a in env.get("UPSTREAMS", "").split(",") if a]
-    checks += [("database", check_database)] * ("DB_HOST" in env) + [("cache", check_cache)] * ("CACHE_ADDR" in env)
-    checks += [("settings", check_settings)] * ("SETTINGS_CONFIGMAP" in env)
-    if "DATA_DIR" in env:
-        checks.append(("storage", lambda: open(os.path.join(env["DATA_DIR"], "heartbeat"), "w").write(str(time.time()))))
     found = []
-    for name, check in checks:
-        try:
-            check()
-        except Exception as error:
-            found.append(f"{name}: {error}")
+    for setting, check in CHECKS.items():
+        if setting in env:
+            try:
+                check()
+            except Exception as error:
+                name = check.__name__.removeprefix("check_") + (f" {env[setting]}" if check is check_upstream else "")
+                found.append(f"{name}: {str(error).strip()}")
     return found
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        found = problems() if self.path == "/" else []
-        status = 404 if self.path not in ("/", "/healthz", "/ready") else 502 if found else 200
-        for problem in found:
-            log(f"ERROR {problem}")
-        error = "; ".join(found) if status != 404 else f"there is no page {self.path}"
-        body = json.dumps({"app": NAME, "ok": status == 200, "error": error}).encode()
+        path = self.path.split("?")[0]
+        if path in ("/healthz", "/ready"):  # says that the server runs, no more
+            return self.answer(200, "ok")
+        if path == "/":
+            found = problems()
+            status = 502 if found else 200
+            for problem in found:
+                log(f"ERROR {problem}")
+        else:
+            found, status = ["not found"], 404
+        log(f"GET {self.path} {status}")
+        self.answer(status, json.dumps({"app": NAME, "ok": not found, "error": "; ".join(found)}))
+
+    def answer(self, status, text):
         self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(text.encode())))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(text.encode())
 
     def log_message(self, *_):
         pass

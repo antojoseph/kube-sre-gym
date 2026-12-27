@@ -14,7 +14,7 @@ def attempt(monkeypatch, name="test:service_selector:0", problems=(), steps=(), 
     monkeypatch.setattr(episodes, "ALERT_SECONDS", 0)
     prompts = []
     answer = {"reason": "", "cause_removed": True, "broke_something": False, "says": "fixed"} | answer
-    llm = SimpleNamespace(tokens={}, chat_json=lambda _system, prompt: prompts.append(prompt) or answer)
+    llm = SimpleNamespace(tokens={}, answered_by="claude", chat_json=lambda _system, prompt: prompts.append(prompt) or answer)
     agent = lambda task, _fix: {"steps": list(steps), "ended": "done", "final_message": "my last words", "task": task}
     return episodes.run_incident(llm, agent, name), prompts
 

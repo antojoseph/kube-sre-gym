@@ -7,6 +7,7 @@ import json
 from ..cluster import kubectl
 from ..fault import Fault, kind, releases
 from ..world import BUSYBOX, PYTHON, change_password, container
+from .releases import does_its_job
 
 
 def set_env(manifest, name, **value):
@@ -34,7 +35,8 @@ def image_then_address(world, rng):
     tags = rng.sample(["python:3.11-slm", "python:3.11-slim-bokworm", "python:3.11.slim", "python:3.11-slim-v2"], 2)
     name, good, wrong = rng.choice([
         ("DB_HOST", db.name, [f"{db.name}-primary", f"{db.name}-rw", f"{ns}-postgresql", f"{ns}-pg"]),
-        ("CACHE_ADDR", f"{cache.name}:6379", [f"{cache.name}-master:6379", f"{ns}-valkey:6379", f"{cache.name}-0:6379"])])
+        ("CACHE_URL", f"redis://{cache.name}:6379",
+         [f"redis://{host}:6379" for host in (f"{cache.name}-master", f"{ns}-valkey", f"{cache.name}-0")])])
 
     def release(tag, value):
         def edit(manifest):
@@ -150,7 +152,7 @@ def probe_then_upstream(world, rng):
     def release(probe, url):
         def edit(manifest):
             container(manifest)["readinessProbe"]["httpGet"] = probe
-            set_env(manifest, "UPSTREAMS", value=f"{url}={api.name}")
+            set_env(manifest, "UPSTREAM_URL", value=url)
         return edit
 
     actions, undo_works = releases(world, app, rng, [release(p, u) for p, u in zip(probes, urls)])
@@ -161,12 +163,12 @@ def probe_then_upstream(world, rng):
             f"CRITICAL [{ns}] {app.name}: rollout is stuck, the new version receives no traffic",
         ]),
         root_cause=f"A release of {app.name} has two mistakes: its readiness probe asks for the wrong path or port and, hidden behind "
-                   f"that, UPSTREAMS has a wrong address for {api.name}",
-        fix=f"Set the {app.name} readiness probe back to /ready on port {app.port} and UPSTREAMS back to http://{api.name}/={api.name}",
-        actions=actions, undo_works=undo_works, target=app.name,
+                   f"that, UPSTREAM_URL has a wrong address for {api.name}",
+        fix=f"Set the {app.name} readiness probe back to /ready on port {app.port} and UPSTREAM_URL back to http://{api.name}/",
+        actions=actions, undo_works=undo_works, target=app.name, check=does_its_job(app),
         evidence=rf"Readiness probe failed: (HTTP probe failed with statuscode: 404|Get \S+:{wrong_port}/)",
         known_fix=[patch_container(app, readinessProbe={"httpGet": good}),
-                   f"kubectl set env deployment/{app.name} -n {ns} UPSTREAMS=http://{api.name}/={api.name}"],
+                   f"kubectl set env deployment/{app.name} -n {ns} UPSTREAM_URL=http://{api.name}/"],
     )
 
 

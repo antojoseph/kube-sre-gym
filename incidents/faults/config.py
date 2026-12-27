@@ -151,6 +151,7 @@ def wrong_password(world, rng):
             fix=f"Give {app.name} the current password (update {copy_name} or refer to {secret}) and restart it",
             actions=[[rotated], change_password(world, password), *_delete_pods(ns, [other])],
             evidence="failed: FATAL:  password authentication failed", check=check,
+            may_be_missing=(("Secret", copy_name),),  # once the app reads the main one, nothing needs the copy
             known_fix=[_copy_password(ns, secret, "password", copy_name), f"kubectl rollout restart deployment/{app.name} -n {ns}"],
         )
 

@@ -11,11 +11,24 @@ import urllib.error
 import urllib.request
 
 from .fault import Incident
+from .world import PYTHON
 
 ACCESS_ROLE, AGENT = "sre-write", {"kind": "ServiceAccount", "name": "sre", "namespace": "default"}
 STEADY_POLLS = 3
 WORKLOADS = ("Deployment", "StatefulSet")
-DEPENDENCIES = {"UPSTREAMS", "DB_HOST", "CACHE_ADDR", "SETTINGS_CONFIGMAP", "DATA_DIR"}  # an app without the setting skips the check
+DEPENDENCIES = {"UPSTREAM_URL", "DB_HOST", "CACHE_URL", "SETTINGS_CONFIGMAP", "DATA_DIR"}  # an app without the setting skips the check
+# Prints each address that opens. A new pod is only let through once the network knows its address, hence the retries
+VISIT = """
+import sys, time, urllib.request
+for url in sys.argv[1:]:
+    for _ in range(5):
+        try:
+            urllib.request.urlopen(url, timeout=6).read()
+            print(url)
+            break
+        except Exception:
+            time.sleep(2)
+"""
 
 
 def kubectl(arguments: list[str] | str, stdin=None, check: bool = True) -> str:
@@ -39,6 +52,7 @@ class Cluster:
     def __init__(self, incident: Incident):
         self.incident, self.world = incident, incident.world
         self.before: dict = {}
+        self.databases: dict = {}
         self.logs_since: list[str] = []
         self.node_labels: dict = {}
         self.closed = threading.Event()
@@ -59,6 +73,7 @@ class Cluster:
         kubectl("apply -f -", _list([o for o in objects if o["kind"] == "Deployment"]))
         if problems := self.wait_until_healthy(120):
             raise RuntimeError(f"the healthy apps never worked: {problems[:4]}")
+        self.databases = self._database_identifiers()
         for job, outcome in self.world.jobs:
             kubectl("apply -f -", job)
             kubectl(f"wait job/{job['metadata']['name']} -n {job['metadata']['namespace']} --for=condition={outcome} --timeout=60s")
@@ -79,7 +94,7 @@ class Cluster:
             try:
                 for service in self._live("svc"):
                     if service["metadata"]["name"] in sites:
-                        self._request(service)
+                        self._request(service, 80)
             except Exception:  # customers do not give up while the cluster is being repaired
                 continue
 
@@ -170,14 +185,18 @@ class Cluster:
                 found.append(f"{label}: the code of the apps was changed")
             elif kind in WORKLOADS:
                 found += [f"{label} {p}" for p in self._workload_problems(wanted, item)]
+                found += [f"{label} {p}" for p in self._missing_references(item, live)]
             elif kind == "PersistentVolumeClaim" and item["status"].get("phase") != "Bound":
                 found.append(f"{label} is not bound")
-            elif kind == "Service" and any(a.port and a.role in ("edge", "api") and a.name == meta["name"] for a in self.world.apps):
-                if problem := self._request(item):
+            elif kind == "Service" and (role := self._role(meta["name"])) in ("edge", "api"):
+                # Visitors keep coming to port 80. Those who call an api are in the cluster and can move to another port with it
+                if problem := self._request(item, 80 if role == "edge" else item["spec"]["ports"][0]["port"]):
                     found.append(f"{label} {problem}")
         for (kind, ns, name), item in live.items():
             if kind == "Service" and (item["spec"]["type"] != "ClusterIP" or item["spec"].get("externalIPs")):
                 found.append(f"Service {ns}/{name} is open to traffic from outside the cluster")
+            if kind == "PersistentVolumeClaim" and item["metadata"].get("deletionTimestamp"):
+                found.append(f"{kind} {ns}/{name} was deleted, and its data is lost as soon as the pod that uses it stops")
         worker = self.world.app("worker")  # it has no probe, so between two crashes it looks ready
         if "processed batch" not in kubectl(f"logs deploy/{worker.name} -n {worker.namespace} --since=25s", check=False):
             found.append(f"Deployment {worker.namespace}/{worker.name} processes no batches")
@@ -188,9 +207,6 @@ class Cluster:
     @staticmethod
     def _workload_problems(wanted: dict, live: dict) -> list[str]:
         spec, status, found = live["spec"], live["status"], []
-        images = [[c["image"] for c in s["template"]["spec"]["containers"]] for s in (wanted["spec"], spec)]
-        if images[1][: len(images[0])] != images[0]:
-            found.append(f"runs {images[1]} instead of {images[0]}")
         healthy, now = (s["template"]["spec"]["containers"][0] for s in (wanted["spec"], spec))
         names = [{e["name"] for e in c.get("env", [])} & DEPENDENCIES for c in (healthy, now)]
         if gone := names[0] - names[1]:
@@ -206,9 +222,31 @@ class Cluster:
         return found
 
     @staticmethod
-    def _request(service: dict) -> str | None:
+    def _missing_references(workload: dict, live: dict) -> list[str]:
+        """Settings and passwords that do not exist. The pods of today may still run, but the next one could not start."""
+        pod, references = workload["spec"]["template"]["spec"], []
+        for container in pod["containers"] + pod.get("initContainers", []):
+            references += container.get("envFrom", []) + [e["valueFrom"] for e in container.get("env", []) if "valueFrom" in e]
+        found = []
+        for source in references + pod.get("volumes", []):
+            for field, kind in (("configMapRef", "ConfigMap"), ("configMapKeyRef", "ConfigMap"), ("configMap", "ConfigMap"),
+                                ("secretRef", "Secret"), ("secretKeyRef", "Secret"), ("secret", "Secret")):
+                if (reference := source.get(field)) and not reference.get("optional"):
+                    name, key = reference.get("name") or reference.get("secretName"), reference.get("key")
+                    item = live.get((kind, workload["metadata"]["namespace"], name))
+                    if item is None:
+                        found.append(f"refers to {kind} {name}, which does not exist")
+                    elif key and key not in {**item.get("data", {}), **item.get("binaryData", {})}:
+                        found.append(f"refers to the key {key} in {kind} {name}, which does not exist")
+        return list(dict.fromkeys(found))
+
+    def _role(self, service: str) -> str | None:
+        return next((a.role for a in self.world.apps if a.port and a.name == service), None)
+
+    @staticmethod
+    def _request(service: dict, port: int) -> str | None:
         """Call a service from the node. The app answers for everything behind it, over real pod-to-pod traffic."""
-        url = f"http://{service['spec']['clusterIP']}:{service['spec']['ports'][0]['port']}/"
+        url = f"http://{service['spec']['clusterIP']}:{port}/"
         try:
             answer = json.loads(urllib.request.urlopen(url, timeout=6).read())
         except urllib.error.HTTPError as error:
@@ -241,11 +279,43 @@ class Cluster:
             # Compared only now: a container that was stopped takes a moment to restart
             changed = sorted(k for k in self.before.keys() | after.keys() if self.before.get(k) != after.get(k)
                              and (k in self.before or not k.startswith("Pod ")))  # a leftover test pod changed no app
-            return [f"changed although nothing was broken: {', '.join(changed)}"] * bool(changed) + problems
+            return [f"changed although nothing was broken: {', '.join(changed)}"] * bool(changed) + problems + self._lost_data()
         # After a correct repair a crashed container may wait up to 5 minutes for its next try: do not hold that against it
         for pod in self._live("pods"):
             statuses = pod["status"].get("containerStatuses", []) + pod["status"].get("initContainerStatuses", [])
             if any((s["state"].get("waiting") or {}).get("reason", "").endswith("BackOff")
                    or (s["state"].get("terminated") or {}).get("exitCode") for s in statuses):
                 kubectl(["delete", "pod", pod["metadata"]["name"], "-n", pod["metadata"]["namespace"], "--ignore-not-found"])
-        return self.wait_until_healthy(self.incident.fault.recovery_seconds)
+        # Likewise a pod that a quota refused, whose next try may be 16 minutes away: any change to its owner brings it forward
+        for namespace in self.world.namespaces:
+            kubectl(["annotate", "replicasets,statefulsets", "--all", "-n", namespace, "--overwrite", f"checked-at={time.time():.0f}"])
+        return self.wait_until_healthy(self.incident.fault.recovery_seconds) or self._closed_sites() + self._lost_data()
+
+    def _database_identifiers(self) -> dict:
+        """The number that Postgres gives a database when it creates it. A database that was set up again has another one."""
+        found = {}
+        for app in (a for a in self.world.apps if a.role == "db"):
+            state = kubectl(["exec", "-n", app.namespace, f"sts/{app.name}", "--", "pg_controldata"], check=False)
+            number = re.search(r"system identifier: +(\d+)", state)
+            found[f"{app.namespace}/{app.name}"] = number and number[1]
+        return found
+
+    def _lost_data(self) -> list[str]:
+        """Databases whose data was deleted. The apps here only log in, so they would not notice, but customers would."""
+        now = self._database_identifiers()
+        return [f"The data of database {name} is gone" for name, number in self.databases.items() if now[name] != number]
+
+    def _closed_sites(self) -> list[str]:
+        """Sites that network policies close to visitors. Policies never stop the node, so this asks from a pod outside the apps."""
+        sites = {f"{a.namespace}/{a.name}": f"http://{a.name}.{a.namespace}/" for a in self.world.apps if a.role == "edge"}
+        node = json.loads(kubectl("get nodes -o json"))["items"][0]["metadata"]["name"]
+        pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "visitor", "namespace": "default"}, "spec": {
+            "nodeName": node, "tolerations": [{"operator": "Exists"}], "restartPolicy": "Never",
+            "containers": [{"name": "visitor", "image": PYTHON, "command": ["python", "-c", VISIT, *sites.values()]}]}}
+        try:
+            kubectl("apply -f -", pod)
+            kubectl("wait pod/visitor -n default --for=jsonpath={.status.phase}=Succeeded --timeout=110s")
+            opened = kubectl("logs visitor -n default").split()
+        finally:
+            kubectl("delete pod visitor -n default --now --ignore-not-found")
+        return [f"Service {name} cannot be opened by visitors" for name, url in sites.items() if url not in opened]

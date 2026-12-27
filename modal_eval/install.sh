@@ -8,7 +8,7 @@ case "$(uname -m)" in
   aarch64) arch=arm64 binary=k3s-arm64 node=arm64 ;;
 esac
 apt-get update -q
-apt-get install -qy --no-install-recommends ca-certificates curl git iptables kmod mount procps skopeo xz-utils
+apt-get install -qy --no-install-recommends ca-certificates curl git iptables kmod mount procps skopeo umoci xz-utils
 
 cd "$(mktemp -d)"
 release="https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}"
@@ -20,9 +20,16 @@ ln -s k3s /usr/local/bin/kubectl
 images=/var/lib/rancher/k3s/agent/images
 mkdir -p $images
 mv "k3s-airgap-images-$arch.tar.zst" $images/
-for image in nginx:1.25 python:3.11-slim busybox:1.36 redis:7 postgres:15; do
+for image in nginx:1.25 busybox:1.36 redis:7 postgres:15; do
   skopeo copy -q "docker://docker.io/library/$image" "docker-archive:$images/${image/:/-}.tar:docker.io/library/$image"
 done
+# The apps need two libraries. A misspelled tag may as well be corrected to the longer one, so the apps must run there too
+pip install -q --no-compile --target packages --python-version 3.11 --platform "manylinux2014_$(uname -m)" --only-binary=:all: \
+  psycopg2-binary==2.9.11 redis==5.3.1
+skopeo copy -q docker://docker.io/library/python:3.11-slim oci:python:apps
+umoci insert --image python:apps packages /usr/local/lib/python3.11/site-packages
+skopeo copy -q oci:python:apps "docker-archive:$images/python.tar:docker.io/library/python:3.11-slim" \
+  --additional-tag docker.io/library/python:3.11-slim-bookworm
 
 node_release="node-$NODE_VERSION-linux-$node.tar.xz"
 curl -fsSLO "https://nodejs.org/dist/$NODE_VERSION/$node_release" -O "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt"

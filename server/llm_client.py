@@ -47,6 +47,7 @@ class LLMClient:
         default_model = "claude-opus-5-6" if self.backend == "anthropic" else "Qwen/Qwen3-14B"
         self.model = os.environ.get("LLM_MODEL", default_model)
         self.tokens = {"input": 0, "output": 0}  # Claude tokens used so far
+        self.answered_by = self.model
 
         if self.backend == "anthropic":
             api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -101,14 +102,20 @@ class LLMClient:
         return json.loads(raw)
 
     def _chat_anthropic(self, system: str, user: str) -> str:
-        """Call the Claude API. The SDK retries rate limits, server errors and dropped connections itself."""
-        response = self.client.messages.create(
+        """Call the Claude API. The SDK retries rate limits, server errors and dropped connections itself.
+
+        Claude's safety filter can take an engineer who tries passwords for an attacker. Another Claude model then answers.
+        """
+        response = self.client.beta.messages.create(
             model=self.model,
             system=system,
             messages=[{"role": "user", "content": user}],
             max_tokens=CLAUDE_MAX_TOKENS,
             output_config={"effort": os.environ.get("LLM_EFFORT", "high")},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
         )
+        self.answered_by = response.model
         self.tokens["input"] += response.usage.input_tokens
         self.tokens["output"] += response.usage.output_tokens
         if response.stop_reason != "end_turn":
